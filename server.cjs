@@ -1,25 +1,245 @@
-const http=require('http'),fs=require('fs'),path=require('path');
-const crypto=require('crypto'),os=require('os');
-const {execFile,spawn}=require('child_process');
-const work=process.env.PLAYER_DATA_DIR||path.resolve(__dirname,'../../../work'), dir=process.env.PLAYER_MUSIC_DIR||path.join(work,'music-export/files');
-const token=process.env.TELEGRAM_BOT_TOKEN||fs.readFileSync(path.join(work,'bot-token.txt'),'utf8').trim(),owner=Number(process.env.TELEGRAM_OWNER_ID||fs.readFileSync(path.join(work,'owner-id.txt'),'utf8'));
+'use strict';
+
+const http=require('node:http'), fs=require('node:fs'), path=require('node:path');
+const crypto=require('node:crypto');
+const {execFile}=require('node:child_process');
+const {serveMedia,validateTrackLink,makeMediaCache}=require('./media.cjs');
+
+const work=process.env.PLAYER_DATA_DIR||path.resolve(__dirname,'../../../work');
+const dir=process.env.PLAYER_MUSIC_DIR||path.join(work,'music-export','files');
+const token=process.env.TELEGRAM_BOT_TOKEN||fs.readFileSync(path.join(work,'bot-token.txt'),'utf8').trim();
+const owner=Number(process.env.TELEGRAM_OWNER_ID||fs.readFileSync(path.join(work,'owner-id.txt'),'utf8'));
 const yt=process.env.YT_DLP_PATH||path.join(work,'yt-dlp.exe');
-const ffmpeg=process.env.FFMPEG_PATH||path.join(work,'ffmpeg-package/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe');
-if(!token||!Number.isSafeInteger(owner)||owner<=0)throw Error('Telegram token and owner ID are required');
+const ffmpeg=process.env.FFMPEG_PATH||path.join(work,'ffmpeg-package','imageio_ffmpeg','binaries','ffmpeg-win-x86_64-v9.0.2.exe');
+const getMedia=makeMediaCache(yt,ffmpeg);
+if(!token||!Number.isSafeInteger(owner)||owner<=0) throw Error('Telegram token and owner ID are required');
 const dbUrl=process.env.DATABASE_URL?new URL(process.env.DATABASE_URL):null;
-if(dbUrl&&process.env.DATABASE_CA)dbUrl.searchParams.delete('sslmode');
-const db=dbUrl?new (require('pg').Pool)({connectionString:dbUrl.toString(),ssl:process.env.DATABASE_CA?{ca:process.env.DATABASE_CA,rejectUnauthorized:true}:process.env.PGSSL==='true'?{rejectUnauthorized:true}:undefined}):null;
-if(process.env.REQUIRE_DATABASE==='true'&&!db)throw Error('Persistent database is required');
-const dbReady=db?db.query('CREATE TABLE IF NOT EXISTS player_state (owner_id TEXT PRIMARY KEY, playlists JSONB NOT NULL)').catch(e=>{console.error('Database initialization failed:',e.message);throw e}):Promise.resolve();
-dbReady.catch(()=>{});
-function authorized(raw){try{const p=new URLSearchParams(raw),hash=p.get('hash');if(!hash||!/^[a-f0-9]{64}$/.test(hash))return false;p.delete('hash');const check=[...p.entries()].sort(([a],[b])=>a.localeCompare(b,'en')).map(([k,v])=>`${k}=${v}`).join('\n');const secret=crypto.createHmac('sha256','WebAppData').update(token).digest();const expected=crypto.createHmac('sha256',secret).update(check).digest();return crypto.timingSafeEqual(expected,Buffer.from(hash,'hex'))&&JSON.parse(p.get('user')).id===owner&&Math.abs(Date.now()/1000-Number(p.get('auth_date')))<86400;}catch{return false}}
-const files=()=>fs.existsSync(dir)?fs.readdirSync(dir).filter(x=>/\.(mp3|m4a)$/i.test(x)).sort((a,b)=>a.localeCompare(b,'ru')):[];
-function deduplicate(items){const seen=new Set();return items.filter(x=>{const k=(x.artist+' '+x.title).toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();if(seen.has(k))return false;seen.add(k);return true})}
-function rank(items,q){const words=q.toLocaleLowerCase().split(/\s+/).filter(Boolean);const score=x=>{const t=(x.title+' '+x.artist).toLocaleLowerCase();return words.filter(w=>t.includes(w)).length*10-(/\b(remix|sped\s*up|slowed|nightcore|instrumental|piano|cover|live)\b/i.test(t)?8:0)};return items.sort((a,b)=>score(b)-score(a))}
-http.createServer((req,res)=>{try{let u=new URL(req.url,'http://localhost');res.setHeader('Cache-Control','no-store');if(u.pathname==='/'){res.setHeader('Content-Type','text/html; charset=utf-8');return fs.createReadStream(path.join(__dirname,'index.html')).pipe(res);}if(u.pathname==='/sw.js'){res.setHeader('Content-Type','text/javascript; charset=utf-8');return fs.createReadStream(path.join(__dirname,'sw.js')).pipe(res);}if(!authorized(u.searchParams.get('auth')||'')){res.writeHead(403);return res.end('Forbidden');}
-if(u.pathname==='/api/search'){let q=(u.searchParams.get('q')||'').trim();if(!q||q.length>120){res.writeHead(400);return res.end('Invalid query')}execFile(yt,['--flat-playlist','--dump-single-json','--no-warnings','--','scsearch20:'+q],{timeout:45000,maxBuffer:3*1024*1024,windowsHide:true},(error,stdout)=>{if(error){res.writeHead(502);return res.end('Search failed')}try{let entries=JSON.parse(stdout).entries||[];let found=entries.filter(x=>{try{return new URL(x.webpage_url).hostname==='soundcloud.com'}catch{return false}}).map(x=>({url:x.webpage_url,title:x.title||'Без названия',artist:x.uploader||'',duration:x.duration||0}));res.setHeader('Content-Type','application/json; charset=utf-8');res.end(JSON.stringify(rank(deduplicate(found),q)))}catch{res.writeHead(502);res.end('Invalid search response')}});return}
-if(u.pathname==='/api/playlists'){const file=path.join(work,'miniapp-playlists.json');res.setHeader('Content-Type','application/json; charset=utf-8');if(req.method==='GET'){if(db){dbReady.then(()=>db.query('SELECT playlists FROM player_state WHERE owner_id=$1',[String(owner)])).then(r=>res.end(JSON.stringify(r.rows[0]?.playlists||{}))).catch(()=>{res.writeHead(503);res.end('{"error":"database unavailable"}')});return}return res.end(fs.existsSync(file)?fs.readFileSync(file):'{}')}if(req.method==='POST'){let data='';req.on('data',c=>{data+=c;if(data.length>200000)req.destroy()});req.on('end',()=>{try{const p=JSON.parse(data);if(!p||typeof p!=='object'||Array.isArray(p))throw Error();if(db){dbReady.then(()=>db.query('INSERT INTO player_state(owner_id,playlists) VALUES($1,$2::jsonb) ON CONFLICT(owner_id) DO UPDATE SET playlists=EXCLUDED.playlists',[String(owner),JSON.stringify(p)])).then(()=>res.end('{"ok":true}')).catch(()=>{res.writeHead(503);res.end('{"ok":false}')});return}fs.writeFileSync(file+'.tmp',JSON.stringify(p));fs.renameSync(file+'.tmp',file);res.end('{"ok":true}')}catch{res.writeHead(400);res.end('{"ok":false}')}});return}res.writeHead(405);return res.end()}
-if(u.pathname==='/stream'){let link=u.searchParams.get('url');let parsed=new URL(link);if(parsed.protocol!=='https:'||parsed.hostname!=='soundcloud.com'||parsed.username||parsed.password){res.writeHead(400);return res.end('Invalid link')}let temp=fs.mkdtempSync(path.join(os.tmpdir(),'nocensor-'));let child=spawn(yt,['--no-playlist','--quiet','-f','bestaudio','-o','-','--',link],{windowsHide:true,cwd:temp});child.on('close',()=>fs.rm(temp,{recursive:true,force:true},()=>{}));let ff=spawn(ffmpeg,['-hide_banner','-loglevel','error','-i','pipe:0','-vn','-c:a','aac','-b:a','128k','-f','adts','pipe:1'],{windowsHide:true});let started=false,reason='';for(const proc of [child,ff])proc.stderr.on('data',chunk=>{reason=(reason+chunk).slice(-4000)});child.stdout.pipe(ff.stdin);ff.stdin.on('error',()=>{});ff.stdout.on('data',chunk=>{if(!started){started=true;res.setHeader('Content-Type','audio/aac')}if(!res.write(chunk))ff.stdout.pause()});res.on('drain',()=>ff.stdout.resume());for(const proc of [child,ff])proc.on('error',()=>{if(!res.headersSent)res.writeHead(502);res.end()});ff.on('close',()=>{if(!started&&!res.headersSent){console.error('Audio stream failed:',reason.replace(/https?:\/\/\S+/g,'[url]').replace(/[\r\n]+/g,' ').slice(0,500));res.writeHead(502)}res.end()});res.on('close',()=>{child.kill();ff.kill()});return}
-if(u.pathname==='/api/tracks'){res.setHeader('Content-Type','application/json; charset=utf-8');return res.end(JSON.stringify(files()));} if(u.pathname==='/audio'){const name=u.searchParams.get('name');if(!files().includes(name))throw Error();const p=path.join(dir,name),size=fs.statSync(p).size,range=req.headers.range;res.setHeader('Content-Type',name.toLowerCase().endsWith('.m4a')?'audio/mp4':'audio/mpeg');res.setHeader('Accept-Ranges','bytes');if(range){const m=/^bytes=(\d+)-(\d*)$/.exec(range);if(!m)throw Error();let start=+m[1],end=m[2]?Math.min(+m[2],size-1):size-1;if(start>=size||end<start){res.writeHead(416,{'Content-Range':`bytes */${size}`});return res.end();}res.writeHead(206,{'Content-Range':`bytes ${start}-${end}/${size}`,'Content-Length':end-start+1});return fs.createReadStream(p,{start,end}).pipe(res);}res.setHeader('Content-Length',size);return fs.createReadStream(p).pipe(res);}res.writeHead(404);res.end();}catch{res.writeHead(404);res.end('Not found');}}).listen(Number(process.env.PORT||3874),process.env.HOST||'127.0.0.1',()=>console.log('Player listening'));
-
-
+if(dbUrl&&process.env.DATABASE_CA) dbUrl.searchParams.delete('sslmode');
+const db=dbUrl?new (require('pg').Pool)({connectionString:dbUrl.toString(),connectionTimeoutMillis:8_000,
+  query_timeout:12_000,ssl:process.env.DATABASE_CA?{ca:process.env.DATABASE_CA,rejectUnauthorized:true}:
+    process.env.PGSSL==='true'?{rejectUnauthorized:true}:undefined}):null;
+if(process.env.REQUIRE_DATABASE==='true'&&!db) throw Error('Persistent database is required');
+let dbReady;
+function ensureTable() {
+  if(!db) return Promise.resolve();
+  if(!dbReady) dbReady=db.query('CREATE TABLE IF NOT EXISTS player_state (owner_id TEXT PRIMARY KEY, playlists JSONB NOT NULL)')
+    .catch(e=>{dbReady=undefined;throw e;});
+  return dbReady;
+}
+const secret=crypto.createHmac('sha256','WebAppData').update(token).digest();
+const sessionSecret=crypto.createHmac('sha256',token).update('nocensor-session-v2').digest();
+const mediaSecret=crypto.createHmac('sha256',token).update('nocensor-media-v2').digest();
+function isHashEqual(a,b) {
+  return /^[a-f0-9]{64}$/.test(b||'')&&crypto.timingSafeEqual(a,Buffer.from(b,'hex'));
+}
+function authorized(raw) {
+  try{
+    const p=new URLSearchParams(raw), hash=p.get('hash');
+    if(p.getAll('hash').length!==1 || new Set(p.keys()).size!==[...p].length) return false;
+    p.delete('hash');
+    const check=[...p.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+'='+v).join('\n');
+    const now=Math.floor(Date.now()/1000), stamp=Number(p.get('auth_date'));
+    return Number.isSafeInteger(stamp)&&stamp<=now+60&&now-stamp<86400&&
+      JSON.parse(p.get('user')).id===owner&&isHashEqual(crypto.createHmac('sha256',secret).update(check).digest(),hash);
+  }catch{return false;}
+}
+function signedSession(exp,key=sessionSecret) {
+  return crypto.createHmac('sha256',key).update(String(owner)+':'+exp).digest();
+}
+function validSession(raw,key=sessionSecret) {
+  const m=/^(\d{10})\.([a-f0-9]{64})$/.exec(raw||'');
+  return !!(m&&Number(m[1])>=Date.now()/1000&&isHashEqual(signedSession(m[1],key),m[2]));
+}
+function sessionOK(req) {
+  const raw=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('nocensor_session='));
+  return validSession(raw?.slice('nocensor_session='.length)) ||
+    validSession(req.headers.authorization?.replace(/^NoCensor /,''));
+}
+function json(res,status,obj) {
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});
+  res.end(JSON.stringify(obj));
+}
+function allFiles() {
+  try{return fs.readdirSync(dir,{withFileTypes:true}).filter(e=>e.isFile()&&/\.(mp3|m4a|aac|wav|ogg|flac)$/i.test(e.name))
+    .map(e=>e.name).sort((a,b)=>a.localeCompare(b,'ru'));}catch(e){if(e.code==='ENOENT')return[];throw e;}
+}
+const MIME={'.mp3':'audio/mpeg','.m4a':'audio/mp4','.aac':'audio/aac','.wav':'audio/wav','.ogg':'audio/ogg','.flac':'audio/flac'};
+function normalize(s) {return s.normalize('NFKC').toLocaleLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();}
+function rank(items,q) {
+  const normalized=normalize(q), words=normalized.split(/\s+/).filter(Boolean);
+  const number=new Intl.Collator('ru',{numeric:true});
+  const score=x=>{
+    const title=normalize(x.title), text=normalize(x.artist+' '+x.title);
+    return (x.source==='library'?20:0)+(title===normalized?60:text.includes(normalized)?32:0)+
+      words.filter(w=>text.includes(w)).length*12-
+      (/\b(remix|sped\s*up|slowed|nightcore|instrumental|piano|cover|live|karaoke)\b|ремикс|замедленн|кавер|караоке/i.test(text)?25:0)-
+      (x.duration>0&&x.duration<=30?18:0);
+  };
+  const seen=new Set();
+  return [...items].sort((a,b)=>score(b)-score(a)||number.compare(a.title,b.title)).filter(x=>{
+    const k=x.source+'|'+normalize(x.artist+' '+x.title);
+    if(seen.has(k)) return false;
+    seen.add(k);return true;
+  }).slice(0,35);
+}
+const searchCache=new Map();
+const audiusCache=new Map();
+const audiusEnabled=process.env.ENABLE_AUDIUS!=='false';
+async function audius(q) {
+  if(!audiusEnabled) return [];
+  const k=normalize(q), cached=audiusCache.get(k);
+  if(cached&&Date.now()-cached.at<180_000)return cached.result;
+  if(audiusCache.size>=40) audiusCache.delete(audiusCache.keys().next().value);
+  const url=new URL('https://api.audius.co/v1/tracks/search');
+  url.search=new URLSearchParams({query:q,limit:12,app_name:'NoCensor'}).toString();
+  const result=fetch(url,{signal:AbortSignal.timeout(8_000)}).then(async r=>{
+    if(!r.ok)throw Error('Audius unavailable');
+    const rows=(await r.json()).data;
+    if(!Array.isArray(rows))throw Error('Audius search response invalid');
+    return rows.filter(x=>x.is_streamable===true&&!x.stream_conditions&&/^[A-Za-z0-9]{2,24}$/.test(x.id))
+      .map(x=>({id:x.id,source:'audius',title:String(x.title||'Без названия').slice(0,200),
+        artist:String(x.user?.name||'').slice(0,160),duration:Number(x.duration)||0,
+        url:/^\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/?$/.test(x.permalink||'')?'https://audius.co'+x.permalink:null}));
+  }).catch(e=>{audiusCache.delete(k);throw e;});
+  audiusCache.set(k,{at:Date.now(),result});return result;
+}
+function soundcloud(q) {
+  const k=normalize(q), cached=searchCache.get(k);
+  if(cached&&Date.now()-cached.at<180_000) return cached.result;
+  if(searchCache.size>=40) searchCache.delete(searchCache.keys().next().value);
+  const result=new Promise((resolve,reject)=>{
+    execFile(yt,['--ignore-config','--flat-playlist','--dump-single-json','--no-warnings','--socket-timeout','7','--retries','0','--','scsearch20:'+q],
+      {timeout:20_000,maxBuffer:3*1024*1024,windowsHide:true},(error,stdout)=>{
+        if(error)return reject(error);
+        try{
+          const rows=JSON.parse(stdout).entries||[];
+          resolve(rows.flatMap(x=>{
+            const url=validateTrackLink(x?.webpage_url||x?.url);
+            return url?[{url,source:'soundcloud',title:String(x.title||'Без названия').slice(0,200),
+              artist:String(x.uploader||'').slice(0,160),duration:Number(x.duration)||0}]:[];
+          }));
+        }catch(e){reject(e);}
+    });
+  }).catch(e=>{searchCache.delete(k);throw e;});
+  searchCache.set(k,{at:Date.now(),result});return result;
+}
+const stateFile=path.join(work,'miniapp-playlists.json');
+async function readState() {
+  if(db){
+    await ensureTable();
+    const r=await db.query('SELECT playlists FROM player_state WHERE owner_id=$1',[String(owner)]);
+    return r.rows[0]?.playlists||{};
+  }
+  try{return JSON.parse(await fs.promises.readFile(stateFile,'utf8'));}
+  catch(e){if(e.code==='ENOENT')return {};throw e;}
+}
+let fileWrites=Promise.resolve();
+async function writeState(playlists) {
+  if(db){
+    await ensureTable();
+    await db.query('INSERT INTO player_state(owner_id,playlists) VALUES($1,$2::jsonb) ON CONFLICT(owner_id) DO UPDATE SET playlists=EXCLUDED.playlists',
+      [String(owner),JSON.stringify(playlists)]);return;
+  }
+  const write=async()=>{
+    await fs.promises.mkdir(work,{recursive:true});
+    await fs.promises.writeFile(stateFile+'.tmp',JSON.stringify(playlists),{mode:0o600});
+    await fs.promises.rename(stateFile+'.tmp',stateFile);
+  };
+  const current=fileWrites.then(write);fileWrites=current.catch(()=>{});await current;
+}
+async function requestJSON(req) {
+  const chunks=[];let size=0;
+  for await(const c of req) {
+    size+=c.length;
+    if(size>500_000)throw Object.assign(Error('Request too large'),{status:413});
+    chunks.push(c);
+  }
+  try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}
+  catch{throw Object.assign(Error('Invalid JSON'),{status:400});}
+}
+function validatePlaylists(p) {
+  if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).length>200||
+      Object.entries(p).some(([k,v])=>!k.trim()||k.length>80||
+        !Array.isArray(v)||v.length>1000||v.some(s=>typeof s!=='string'||!s||s.length>2500))) {
+    throw Object.assign(Error('Invalid playlists'),{status:400});
+  }
+}
+const staticFiles=new Map([['/',['index.html','text/html; charset=utf-8']],['/sw.js',['sw.js','text/javascript; charset=utf-8']],
+  ['/manifest.webmanifest',['manifest.webmanifest','application/manifest+json']],['/icon-192.png',['icon-192.png','image/png']],
+  ['/icon-512.png',['icon-512.png','image/png']]]);
+async function handle(req,res) {
+  const u=new URL(req.url,'http://localhost');
+  res.setHeader('Cache-Control','no-store');
+  res.setHeader('Referrer-Policy','no-referrer');
+  if(staticFiles.has(u.pathname)){
+    if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'Method not allowed'});
+    const [file,type]=staticFiles.get(u.pathname), p=path.join(__dirname,file), stat=await fs.promises.stat(p);
+    res.writeHead(200,{'Content-Type':type,'Content-Length':stat.size});
+    if(req.method==='HEAD')return res.end();
+    return fs.createReadStream(p).on('error',()=>res.destroy()).pipe(res);
+  }
+  if(u.pathname==='/healthz')return json(res,200,{ok:true,version:'player-2'});
+  if(u.pathname==='/api/session'&&req.method==='POST') {
+    if(!authorized(req.headers.authorization?.replace(/^Telegram /,''))) return json(res,403,{error:'Telegram authorization required'});
+    const exp=Math.floor(Date.now()/1000)+86400;
+    const secure=req.socket.encrypted||req.headers['x-forwarded-proto']==='https';
+    const session=exp+'.'+signedSession(exp).toString('hex');
+    const mediaExp=Math.floor(Date.now()/1000)+4*3600;
+    const media=mediaExp+'.'+signedSession(mediaExp,mediaSecret).toString('hex');
+    res.setHeader('Set-Cookie','nocensor_session='+session+
+      '; Max-Age=86400; HttpOnly; SameSite=Lax; Path=/'+(secure?'; Secure':''));
+    return json(res,200,{ok:true,session,media});
+  }
+  const mediaOK=['/stream','/audio'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
+  if(!mediaOK&&!sessionOK(req)&&!authorized(u.searchParams.get('auth')||''))return json(res,403,{error:'Telegram authorization required'});
+  if(u.pathname==='/api/search'&&req.method==='GET') {
+    const q=(u.searchParams.get('q')||'').trim();
+    if(!q||q.length>120||!normalize(q))return json(res,400,{error:'Invalid query'});
+    const words=normalize(q).split(/\s+/);
+    const local=allFiles().filter(name=>words.every(w=>normalize(name).includes(w))).map(name=>
+      ({name,source:'library',artist:'',title:name.replace(/\.[^.]+$/,''),duration:0}));
+    const source=u.searchParams.get('source');
+    if(source==='library') return json(res,200,rank(local,q));
+    if(source==='soundcloud'||source==='audius') {
+      try{return json(res,200,rank(await (source==='soundcloud'?soundcloud(q):audius(q)),q));}
+      catch{return json(res,502,{error:'Music source unavailable'});}
+    }
+    const results=await Promise.allSettled([soundcloud(q),audius(q)]);
+    if(results.every(x=>x.status==='rejected')&&!local.length)return json(res,502,{error:'Music sources unavailable'});
+    return json(res,200,rank(local.concat(...results.flatMap(x=>x.status==='fulfilled'?[x.value]:[])),q));
+  }
+  if(u.pathname==='/api/tracks'&&req.method==='GET') return json(res,200,allFiles());
+  if(u.pathname==='/api/playlists') {
+    if(req.method==='GET') {
+      try{return json(res,200,await readState());}
+      catch{return json(res,503,{error:'Playlist storage unavailable'});}
+    }
+    if(req.method==='POST') {
+      const state=await requestJSON(req);validatePlaylists(state);
+      try{await writeState(state);return json(res,200,{ok:true});}
+      catch{return json(res,503,{error:'Playlist storage unavailable'});}
+    }
+    return json(res,405,{error:'Method not allowed'});
+  }
+  if(u.pathname==='/stream') {
+    if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'Method not allowed'});
+    const link=validateTrackLink(u.searchParams.get('url'));
+    if(!link)return json(res,400,{error:'Invalid SoundCloud track'});
+    let p;
+    try{p=await getMedia(link);}
+    catch(e){if(!res.destroyed)return json(res,e.status||502,{error:'Audio source unavailable'});return;}
+    if(!res.destroyed)return serveMedia(req,res,p,'audio/mp4');
+    return;
+  }
+  if(u.pathname==='/audio') {
+    const name=u.searchParams.get('name');
+    if(!allFiles().includes(name))return json(res,404,{error:'Track not found'});
+    return serveMedia(req,res,path.join(dir,name),MIME[path.extname(name).toLowerCase()]);
+  }
+  return json(res,404,{error:'Not found'});
+}
+http.createServer((req,res)=>handle(req,res).catch(e=>{
+  if(res.destroyed)return;
+  if(res.headersSent)return res.destroy();
+  json(res,e.status||500,{error:e.status?e.message:'Service unavailable'});
+})).listen(Number(process.env.PORT||3874),process.env.HOST||'127.0.0.1',()=>console.log('Player listening'));
