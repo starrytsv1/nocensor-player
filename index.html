@@ -11,6 +11,7 @@
 <style>
 :root{color-scheme:dark;--bg:#101514;--panel:#18211e;--line:#2a3831;--mint:#a6efbe;--ink:#eef6ed;--dim:#a7b9ad}*{box-sizing:border-box}body{margin:0;background:radial-gradient(at 70% 0%,#233b30,#101514 62%);background-repeat:no-repeat;color:var(--ink);font:15px/1.45 system-ui,sans-serif}button,input,select{font:inherit}button{color:inherit;cursor:pointer}button:disabled{opacity:.45;cursor:default}a{color:var(--mint)}main{max-width:600px;margin:auto;padding:24px 18px 190px}header{display:flex;align-items:center;justify-content:space-between;margin-bottom:30px}.brand{display:flex;align-items:center;gap:10px;letter-spacing:.11em;font-weight:800;font-size:13px}.logo{background:var(--mint);color:#123022;border-radius:12px;width:40px;height:40px;display:grid;place-items:center;font-size:24px}.pill,.glyph{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:8px 12px}.glyph{width:39px;height:39px;flex:none;padding:0;display:grid;place-items:center}.primary{background:var(--mint);color:#14291c;border:0;border-radius:10px;font-weight:750;padding:9px 14px}.ghost{border:0;background:transparent;color:var(--mint);padding:0}.muted{color:var(--dim)}h1{font-size:34px;margin:7px 0 4px;line-height:1.15;letter-spacing:-.04em}h2{font-size:18px;margin-top:24px}.intro{min-height:3em;margin:6px 0 18px}.actions{display:flex;flex-wrap:wrap;gap:8px}.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.tile{min-height:92px;text-align:left;display:grid;align-content:center;gap:3px;background:linear-gradient(125deg,#293b31,#18211e);border:1px solid #35493d;border-radius:13px;padding:13px;overflow-wrap:anywhere}.tile:nth-child(3n+2){background:linear-gradient(125deg,#39394c,#262630);border-color:#45445a}.tile:nth-child(3n){background:linear-gradient(125deg,#493c2e,#29251d);border-color:#54483b}.more{font-size:12px;color:var(--dim)}form.search{display:flex;gap:8px;margin:16px 0}input[type=search],input[type=text]{background:#202b24;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0;width:100%}input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--mint);outline-offset:2px}.result{min-height:45px}.row{display:flex;gap:9px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.track{flex:1;overflow:hidden;text-align:left;border:0;background:none;padding:0}.track span{display:block}.track .label{font-weight:700;overflow-wrap:anywhere}.track small{font-size:12px;color:var(--dim)}.track a{font-size:12px}.player{position:fixed;z-index:2;bottom:0;left:0;right:0;background:#17201bf5;box-shadow:0 -9px 28px #0006;border-top:1px solid var(--line);padding:10px 18px calc(9px + env(safe-area-inset-bottom))}.player-in{max-width:565px;margin:auto}.controls{display:flex;gap:8px;align-items:center}.now{flex:1;min-width:0}.now b{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}.now small{font-size:12px;color:var(--dim)}.transport{display:flex;align-items:center;gap:8px}.toggle{background:var(--mint);color:#153124;width:43px;height:43px;border:0;border-radius:50%;font-size:18px;font-weight:800}.seek-row{display:flex;gap:8px;align-items:center;font-variant-numeric:tabular-nums;font-size:11px;color:var(--dim);margin-top:6px}.seek-row input{width:100%;min-width:0;accent-color:var(--mint)}.notice{padding:10px 12px;border:1px solid var(--line);border-radius:10px;color:var(--dim);margin:10px 0}.notice:empty{display:none}.notice[data-error]{color:#ffbfba}.help{font-size:13px;color:var(--dim)}dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:14px;width:min(90vw,390px);padding:20px}dialog::backdrop{background:#0009}select{width:100%;border:1px solid var(--line);background:#202b24;color:var(--ink);padding:10px;border-radius:10px}dialog .actions{margin-top:14px}#file-input{display:none}@media(max-width:380px){.glyph{width:34px}.actions{gap:6px}.transport .glyph{width:34px}}
 </style>
+<style>.row .offline-state{display:block;margin-top:3px;color:var(--mint)}.row .offline-error{color:#ffbfba}</style>
 </head>
 <body>
 <main>
@@ -76,12 +77,13 @@ function startAudio(source,object=false){
 async function play(items,i) {
   if(!items[i])return;
   queue=items;position=i;const n=queue[i],request=++playableId;prepare(n);
-  if(appView!=='downloads'&&!localItem(n)&&navigator.onLine&&linked){
+  if(appView!=='downloads'&&!savedKeys.has(trackKey(n))&&!localItem(n)&&navigator.onLine&&linked){
     startAudio(mediaUrl(n));return;
   }
   const blob=await getBlob(n).catch(()=>null);
   if(request!==playableId)return;
   if(blob)return startAudio(URL.createObjectURL(blob),true);
+  if(!localItem(n)&&navigator.onLine&&linked){startAudio(mediaUrl(n));return}
   audio.pause();audio.removeAttribute('src');audio.load();
   $('status').textContent=!navigator.onLine?'Трек не сохранён офлайн':'Файл недоступен на этом устройстве';
 }
@@ -129,7 +131,15 @@ function addRows(out,items,options={}){
     if(remoteItem(id))main.append(node('small','',((id.startsWith('au:')?'Audius':'SoundCloud')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
     if(localItem(id))main.append(node('small','','На этом устройстве'));
     row.append(button('▶',()=>play(items,i),'glyph','Воспроизвести '+label(id)),main);
-    if(!localItem(id)&&info.downloadable!==false&&options.download!==false)row.append(button('↓',()=>download(id),'glyph','Сохранить на устройство'));
+    const key=trackKey(id);
+    const state=node('small','offline-state');
+    const saveButton=button('↓',()=>download(id),'glyph','Сохранить на устройство');
+    main.append(state);
+    if(!localItem(id)&&options.download!==false)row.append(saveButton);
+    row.dataset.offlineKey=key;
+    saveButton.classList.add('offline-button');
+    row.dataset.canDownload=String(info.downloadable!==false);
+    renderOffline(row);
     if(remoteItem(id)&&/^https:\/\/(soundcloud\.com|audius\.co)\//.test(info.url||'')){
       const source=node('a','more','Источник');source.href=info.url;source.target='_blank';source.rel='noopener noreferrer';row.append(source);
     }
@@ -245,28 +255,81 @@ async function useDB(mode,fn){
   const db=await openDB();
   try{return await new Promise((ok,fail)=>{const tx=db.transaction('tracks',mode),req=fn(tx.objectStore('tracks'));tx.oncomplete=()=>ok(req.result);tx.onabort=tx.onerror=()=>fail(tx.error||req.error);})}finally{db.close()}
 }
-const getBlob=n=>useDB('readonly',s=>s.get(n));
 const getKeys=()=>useDB('readonly',s=>s.getAllKeys());
+const savedKeys=new Map(), downloads=new Map();
+const indexed=getKeys().then(keys=>{
+  for(const id of keys)savedKeys.set(trackKey(id),id);
+  refreshOffline();
+}).catch(()=>{});
+async function getBlob(id){
+  await indexed;
+  return useDB('readonly',s=>s.get(savedKeys.get(trackKey(id))||id));
+}
+function renderOffline(row){
+  const key=row.dataset.offlineKey, saved=savedKeys.has(key), pending=downloads.get(key);
+  const text=row.querySelector('.offline-state'), button=row.querySelector('.offline-button');
+  const unavailable=row.dataset.canDownload==='false';
+  text.textContent=saved?'Сохранено офлайн':pending?.text||(unavailable?'Только онлайн':'');
+  text.classList.toggle('offline-error',!!pending?.error&&!saved);
+  if(button){
+    button.hidden=unavailable&&!saved;
+    button.style.display=button.hidden?'none':'';
+    button.disabled=saved||!!pending?.busy;
+    button.textContent=saved?'✓':pending?.busy?'…':'↓';
+    button.setAttribute('aria-label',saved?'Сохранено офлайн':pending?.busy?'Идёт скачивание':'Сохранить на устройство');
+  }
+}
+function refreshOffline(key){
+  for(const row of document.querySelectorAll('.row[data-offline-key]')){
+    if(!key||row.dataset.offlineKey===key)renderOffline(row);
+  }
+}
 async function download(id){
-  if(!linked||!navigator.onLine)return notice('Скачивание доступно онлайн из Telegram.',true);
+  const key=trackKey(id);
+  await indexed;
+  if(savedKeys.has(key)||downloads.get(key)?.busy)return;
+  function update(text,busy=true){
+    downloads.set(key,{text,busy,error:!busy});
+    refreshOffline(key);
+  }
+  if(!linked||!navigator.onLine){update('Для скачивания открой плеер в Telegram с интернетом.',false);return}
+  update('Запрашиваю файл…');
   notice('Сохраняю «'+label(id)+'»…');
   try{
     const item=result(id);
     const url=id.startsWith('au:')?'/api/download?id='+encodeURIComponent(item.id):id.startsWith('sc:')?'/api/download?url='+encodeURIComponent(item.url):mediaUrl(id);
     const r=await fetch(url,{credentials:'same-origin',headers:authHeaders(),signal:AbortSignal.timeout(150_000)});
-    if(r.status===403&&remoteItem(id))return notice('Источник не предоставляет оригинал для скачивания без входа. Трек можно оставить в плейлисте.',true);
-    if(!r.ok)throw Error();
-    const raw=await r.blob(),size=Number(r.headers.get('content-length'));
-    if(!raw.size||(size&&raw.size!==size))throw Error();
+    if(r.status===403&&remoteItem(id))throw Error('Источник не предоставил файл для офлайна.');
+    if(!r.ok)throw Error('Сервер не отдал файл (HTTP '+r.status+'). Попробуй ещё раз.');
+    const size=Number(r.headers.get('content-length'));
+    let raw;
+    if(r.body?.getReader){
+      const reader=r.body.getReader(),chunks=[];let received=0,last='';
+      for(;;){
+        const {value,done}=await reader.read();if(done)break;
+        chunks.push(value);received+=value.byteLength;
+        const progress=size?Math.min(100,Math.floor(received*100/size))+'%':(received/1048576).toFixed(1)+' МБ';
+        if(last!==progress){last=progress;update('Скачивается · '+progress)}
+      }
+      raw=new Blob(chunks,{type:r.headers.get('content-type')||''});
+    }else{update('Скачивается…');raw=await r.blob()}
+    if(!raw.size||(size&&raw.size!==size))throw Error('Файл пришёл не полностью. Повтори скачивание.');
     const signature=new Uint8Array(await raw.slice(0,12).arrayBuffer());
     const tag=String.fromCharCode(...signature);
     const type=tag.startsWith('fLaC')?'audio/flac':tag.startsWith('RIFF')&&tag.endsWith('WAVE')?'audio/wav':
       tag.startsWith('OggS')?'audio/ogg':tag.slice(4,8)==='ftyp'?'audio/mp4':tag.startsWith('ID3')?'audio/mpeg':
       signature[0]===255&&(signature[1]&224)===224?((signature[1]&6)===0?'audio/aac':'audio/mpeg'):raw.type;
-    if(!type.startsWith('audio/'))return notice('Источник вернул файл в неподдерживаемом формате.',true);
+    if(!type.startsWith('audio/'))throw Error('Источник вернул файл в неподдерживаемом формате.');
+    update('Сохраняю на устройство…');
     await useDB('readwrite',s=>s.put(raw.slice(0,raw.size,type),id));
+    savedKeys.set(key,id);downloads.delete(key);refreshOffline(key);
     notice('Сохранено на этом устройстве.');
-  }catch{notice('Не удалось сохранить файл. Проверь соединение и свободное место.',true)}
+  }catch(e){
+    const msg=e.name==='QuotaExceededError'?'Недостаточно места на устройстве.':
+      e.name==='TimeoutError'?'Истекло время скачивания. Попробуй ещё раз.':
+      e instanceof TypeError?'Загрузка прервалась. Проверь сеть и повтори.':e.message||'Не удалось сохранить файл.';
+    update(msg,false);notice(msg,true);
+  }
 }
 $('file-input').onchange=async e=>{
   const files=[...e.target.files].filter(f=>validExt.test(f.name));e.target.value='';
@@ -275,7 +338,7 @@ $('file-input').onchange=async e=>{
   try{
     for(const file of files){
       const id='device:'+JSON.stringify({id:crypto.randomUUID(),title:file.name.replace(validExt,'')});
-      await useDB('readwrite',s=>s.put(file,id));count++;
+      await useDB('readwrite',s=>s.put(file,id));savedKeys.set(trackKey(id),id);count++;
     }
     notice('Импортировано на это устройство: '+count+'. Файлы не отправлены на сервер.');
     if(appView==='home')home();
