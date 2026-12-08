@@ -171,6 +171,7 @@ function validatePlaylists(p) {
   }
 }
 const staticFiles=new Map([['/',['index.html','text/html; charset=utf-8']],['/sw.js',['sw.js','text/javascript; charset=utf-8']],
+  ['/import.js',['import.js','text/javascript; charset=utf-8']],
   ['/manifest.webmanifest',['manifest.webmanifest','application/manifest+json']],['/icon-192.png',['icon-192.png','image/png']],
   ['/icon-512.png',['icon-512.png','image/png']]]);
 async function handle(req,res) {
@@ -198,6 +199,30 @@ async function handle(req,res) {
   }
   const mediaOK=['/stream','/audio'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
   if(!mediaOK&&!sessionOK(req)&&!authorized(u.searchParams.get('auth')||''))return json(res,403,{error:'Telegram authorization required'});
+  if(u.pathname==='/api/import/soundcloud'&&req.method==='POST'){
+    const input=await requestJSON(req);
+    let link;
+    try{link=new URL(input.url)}catch{return json(res,400,{error:'Укажи ссылку на плейлист или лайки SoundCloud.'})}
+    if(link.protocol!=='https:'||link.username||link.password||link.port)return json(res,400,{error:'Нужна обычная HTTPS-ссылка SoundCloud.'});
+    try{
+      if(link.hostname==='on.soundcloud.com'&&/^\/[A-Za-z0-9]+\/?$/.test(link.pathname)){
+        const reply=await fetch(link.origin+link.pathname,{redirect:'manual',signal:AbortSignal.timeout(8000)});
+        await reply.body?.cancel();
+        link=new URL(reply.headers.get('location'));
+      }
+      if(!['soundcloud.com','www.soundcloud.com','m.soundcloud.com'].includes(link.hostname)||!/^\/[\w-]+\/(sets\/[\w-]+|likes)\/?$/.test(link.pathname))return json(res,400,{error:'Скопируй полный адрес публичного плейлиста или страницы /likes из браузера.'});
+      const {stdout}=await run(yt,['--ignore-config','--flat-playlist','--dump-single-json','--no-warnings','--socket-timeout','8','--retries','1','--playlist-end','1001','--','https://soundcloud.com'+link.pathname],{timeout:45000,maxBuffer:24*1024*1024,windowsHide:true});
+      const set=JSON.parse(stdout),entries=set.entries||[];
+      if(entries.length>1000)return json(res,422,{error:'В подборке больше 1000 записей. Раздели её на несколько плейлистов.'});
+      const tracks=entries.flatMap(e=>{
+        const url=validateTrackLink(e?.webpage_url||e?.url);
+        if(!url)return [];
+        const [,artist,title]=new URL(url).pathname.split('/');
+        return [{url,artist:String(e.uploader||artist).slice(0,160),title:String(e.title||title.replace(/-/g,' ')).slice(0,200),source:'soundcloud',duration:Number(e.duration)||0}];
+      });
+      return json(res,200,{name:set.title||'SoundCloud',tracks,skipped:entries.length-tracks.length});
+    }catch{return json(res,502,{error:'SoundCloud не вернул подборку. Проверь, что ссылка открывается без входа.'});}
+  }
   if(u.pathname==='/api/download'&&req.method==='GET'){
     let url;
     if(u.searchParams.has('id')){
