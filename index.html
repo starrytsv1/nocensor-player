@@ -199,9 +199,17 @@ function search(query='',selection=null){
     addRows(out,local,{choose,empty:linked?'Ищем музыку…':'В сохранённых файлах ничего не найдено.'});
     if(!linked){summary.textContent='Поиск по файлам на этом устройстве.';return}
     const bySource={library:[],soundcloud:[],audius:[]}, failed=[];let pending=3;
+    const requested=q.toLocaleLowerCase();
+    const variants=/remix|ремикс|slowed|sped up|nightcore|reverb|кавер|замедлен|караоке|пианино|\b(?:piano|cover|live|instrumental|karaoke|clean|edit|mashup)\b/giu;
+    function relevance(id){
+      const info=result(id), title=(info.title||label(id)).toLocaleLowerCase();
+      const text=(info.artist||'').toLocaleLowerCase()+' '+title;
+      const variant=[...title.matchAll(variants)].some(m=>!requested.includes(m[0].toLocaleLowerCase()));
+      return words.filter(w=>text.includes(w)).length*40+(title===requested?80:0)-(variant?125:0);
+    }
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
-      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])],{choose,empty:pending?'Ищем музыку…':'По этому запросу ничего не найдено.'});
+      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])].sort((a,b)=>relevance(b)-relevance(a)),{choose,empty:pending?'Ищем музыку…':'По этому запросу ничего не найдено.'});
       summary.textContent=pending?'Источники отвечают по очереди…':failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
     await Promise.all(Object.entries({library:'библиотека',soundcloud:'SoundCloud',audius:'Audius'}).map(async([source,label])=>{try{
