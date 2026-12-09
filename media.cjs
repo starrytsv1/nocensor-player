@@ -74,13 +74,13 @@ function makeMediaCache(yt,ffmpeg) {
     try {
       await new Promise((resolve,reject)=>{
         const source=spawn(yt,['--ignore-config','--no-playlist','--quiet','--socket-timeout','7',
-          '--retries','1','--fragment-retries','1','--max-filesize','30M','-f','bestaudio','-o','-','--',url],
+          '--retries','1','--fragment-retries','1','--max-filesize','30M','-f','bestaudio[protocol=https]/bestaudio','-o','-','--',url],
           {cwd:dir,windowsHide:true,stdio:['ignore','pipe','ignore']});
         const converter=spawn(ffmpeg,['-nostdin','-hide_banner','-loglevel','error','-i','pipe:0',
           '-map','0:a:0','-vn','-t','1200','-c:a','aac','-b:a','128k','-movflags','+faststart',file],
           {cwd:dir,windowsHide:true,stdio:['pipe','ignore','ignore']});
         let codes=0, settled=false;
-        const timer=setTimeout(()=>finish(Error('Audio preparation timed out')),43_000);
+        const timer=setTimeout(()=>finish(Error('Audio preparation timed out')),100_000);
         function finish(error) {
           if(settled) return;
           settled=true;

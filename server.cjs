@@ -75,9 +75,9 @@ function rank(items,q) {
   const number=new Intl.Collator('ru',{numeric:true});
   const score=x=>{
     const title=normalize(x.title), text=normalize(x.artist+' '+x.title);
-    return (x.source==='library'?20:0)+(title===normalized?60:text.includes(normalized)?32:0)+
+    return (x.source==='library'?5:0)+(title===normalized?60:text.includes(normalized)?32:0)+
       words.filter(w=>text.includes(w)).length*12-
-      (/\b(remix|sped\s*up|slowed|nightcore|instrumental|piano|cover|live|karaoke)\b|ремикс|замедленн|кавер|караоке/i.test(text)?25:0)-
+      (/\b(remix|sped\s*up|slowed|nightcore|reverb|mashup|clean|edit|instrumental|piano|cover|live|karaoke)\b|ремикс|замедленн|кавер|караоке/i.test(text)&&!/remix|ремикс|slowed|sped up|cover|live|piano|nightcore|караоке|кавер/i.test(normalized)?125:0)-
       (x.duration>0&&x.duration<=30?18:0);
   };
   const seen=new Set();
@@ -197,7 +197,7 @@ async function handle(req,res) {
       '; Max-Age=86400; HttpOnly; SameSite=Lax; Path=/'+(secure?'; Secure':''));
     return json(res,200,{ok:true,session,media});
   }
-  const mediaOK=['/stream','/audio'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
+  const mediaOK=['/stream','/audio','/audius-stream'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
   if(!mediaOK&&!sessionOK(req)&&!authorized(u.searchParams.get('auth')||''))return json(res,403,{error:'Telegram authorization required'});
   if(u.pathname==='/api/import/soundcloud'&&req.method==='POST'){
     const input=await requestJSON(req);
@@ -223,7 +223,20 @@ async function handle(req,res) {
       return json(res,200,{name:set.title||'SoundCloud',tracks,skipped:entries.length-tracks.length});
     }catch{return json(res,502,{error:'SoundCloud не вернул подборку. Проверь, что ссылка открывается без входа.'});}
   }
-  if(u.pathname==='/api/download'&&req.method==='GET'){
+  if(u.pathname==='/audius-stream'&&['GET','HEAD'].includes(req.method)){
+    const id=u.searchParams.get('id');
+    if(!/^[A-Za-z0-9]{2,24}$/.test(id||''))return json(res,400,{error:'Invalid track ID'});
+    const abort=new AbortController();
+    res.once('close',()=>abort.abort());
+    const file=await fetch('https://api.audius.co/v1/tracks/'+id+'/stream?app_name=NoCensor',{method:req.method,headers:req.headers.range?{range:req.headers.range}:{},signal:abort.signal});
+    if(!file.ok){await file.body?.cancel();return json(res,file.status,{error:'Audio unavailable'});}
+    for(const key of ['content-type','content-range','accept-ranges','content-length']){
+      if(file.headers.has(key)&&!file.headers.has('content-encoding'))res.setHeader(key,file.headers.get(key));
+    }
+    res.statusCode=file.status;
+    if(!file.body)return res.end();
+    return pipeline(Readable.fromWeb(file.body),res);
+  }  if(u.pathname==='/api/download'&&req.method==='GET'){
     let url;
     if(u.searchParams.has('id')){
       const id=u.searchParams.get('id');
