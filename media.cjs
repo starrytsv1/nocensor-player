@@ -68,16 +68,16 @@ function makeMediaCache(yt,ffmpeg) {
       if(old) remove(...old);
     }
   }
-  async function build(url) {
+  async function build(url, fast = true) {
     const dir=await fsp.mkdtemp(path.join(os.tmpdir(),'nocensor-'));
     const file=path.join(dir,'track.m4a');
     try {
       await new Promise((resolve,reject)=>{
         const source=spawn(yt,['--ignore-config','--no-playlist','--quiet','--socket-timeout','7',
-          '--retries','1','--fragment-retries','1','--max-filesize','30M','-f','bestaudio[protocol=https]/bestaudio','-o','-','--',url],
+          '--retries','1','--fragment-retries','1','--concurrent-fragments','4','--max-filesize','30M','-f',fast?'bestaudio[acodec^=mp4a]':'bestaudio','-o','-','--',url],
           {cwd:dir,windowsHide:true,stdio:['ignore','pipe','ignore']});
         const converter=spawn(ffmpeg,['-nostdin','-hide_banner','-loglevel','error','-i','pipe:0',
-          '-map','0:a:0','-vn','-t','1200','-c:a','aac','-b:a','128k','-movflags','+faststart',file],
+          '-map','0:a:0','-vn','-t','1200',...(fast?['-c:a','copy']:['-c:a','aac','-b:a','128k']),'-movflags','+faststart',file],
           {cwd:dir,windowsHide:true,stdio:['pipe','ignore','ignore']});
         let codes=0, settled=false;
         const timer=setTimeout(()=>finish(Error('Audio preparation timed out')),100_000);
@@ -100,6 +100,7 @@ function makeMediaCache(yt,ffmpeg) {
       return file;
     } catch(e) {
       await fsp.rm(dir,{recursive:true,force:true}).catch(()=>{});
+      if(fast)return build(url,false);
       throw e;
     }
   }
