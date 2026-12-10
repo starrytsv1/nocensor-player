@@ -197,7 +197,7 @@ async function handle(req,res) {
       '; Max-Age=86400; HttpOnly; SameSite=Lax; Path=/'+(secure?'; Secure':''));
     return json(res,200,{ok:true,session,media});
   }
-  const mediaOK=['/stream','/audio','/audius-stream'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
+  const mediaOK=['/stream','/hls','/audio','/audius-stream'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
   if(!mediaOK&&!sessionOK(req)&&!authorized(u.searchParams.get('auth')||''))return json(res,403,{error:'Telegram authorization required'});
   if(u.pathname==='/api/import/soundcloud'&&req.method==='POST'){
     const input=await requestJSON(req);
@@ -295,7 +295,17 @@ async function handle(req,res) {
     }
     return json(res,405,{error:'Method not allowed'});
   }
-  if(u.pathname==='/stream') {
+  if(u.pathname==='/hls'&&req.method==='GET'){
+    const track=validateTrackLink(u.searchParams.get('url'));
+    if(!track)return json(res,400,{error:'Invalid track'});
+    try{
+      const {stdout}=await run(yt,['--ignore-config','--no-playlist','--no-warnings','--socket-timeout','7','--retries','0','-f','bestaudio[protocol^=m3u8]','--get-url','--',track],{timeout:20000,windowsHide:true});
+      const stream=new URL(stdout.trim());
+      if(stream.protocol!=='https:'||!stream.hostname.endsWith('.sndcdn.com'))throw Error();
+      res.writeHead(302,{Location:stream.href});
+      return res.end();
+    }catch{return json(res,502,{error:'Stream unavailable'});}
+  }  if(u.pathname==='/stream') {
     if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'Method not allowed'});
     const link=validateTrackLink(u.searchParams.get('url'));
     if(!link)return json(res,400,{error:'Invalid SoundCloud track'});

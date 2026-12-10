@@ -50,9 +50,9 @@ function localItem(n){return typeof n==='string'&&n.startsWith('device:')}
 function remoteItem(n){return n.startsWith('sc:')||n.startsWith('au:')}
 function result(n){if(remoteItem(n)||localItem(n)||n.startsWith('ref:')){try{return JSON.parse(n.slice(n.indexOf(':')+1))}catch{}}return{}}
 function label(n){const a=result(n);return a.title?(a.artist?a.artist+' — ':'')+a.title:n.replace(validExt,'')}
-function mediaUrl(n){
+function mediaUrl(n, nativeHls=true){
   if(n.startsWith('au:')){const id=result(n).id;return /^[A-Za-z0-9]{2,24}$/.test(id||'')?'/audius-stream?id='+id+'&ticket='+encodeURIComponent(mediaTicket||''):''}
-  const url=n.startsWith('sc:')?'/stream?url='+encodeURIComponent(result(n).url):'/audio?name='+encodeURIComponent(n);
+  const url=n.startsWith('sc:')?(nativeHls&&audio.canPlayType('application/vnd.apple.mpegurl')?'/hls?url=':'/stream?url=')+encodeURIComponent(result(n).url):'/audio?name='+encodeURIComponent(n);
   return url+(mediaTicket?'&ticket='+encodeURIComponent(mediaTicket):'');
 }
 function authHeaders(base={}){return {...base,...(session?{authorization:'NoCensor '+session}:{})}}
@@ -111,6 +111,7 @@ audio.addEventListener('waiting',()=>{$('status').textContent='Загрузка�
 for(const event of ['timeupdate','loadedmetadata','durationchange'])audio.addEventListener(event,renderTransport);
 audio.addEventListener('error',async()=>{const id=queue[position],n=playableId;
   if(!id)return;
+  if(id.startsWith('sc:')&&audio.getAttribute('src')?.startsWith('/hls?'))return startAudio(mediaUrl(id,false));
   if(!localItem(id)&&!objectUrl){const b=await getBlob(id).catch(()=>null);if(n!==playableId)return;
     if(b&&!objectUrl)return startAudio(URL.createObjectURL(b),true);}
   $('status').textContent='Трек недоступен. Попробуй ещё раз.';renderTransport();
@@ -213,10 +214,12 @@ function search(query='',selection=null){
       summary.textContent=pending?'Источники отвечают по очереди…':failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
     await Promise.all(Object.entries({library:'библиотека',soundcloud:'SoundCloud',audius:'Audius'}).map(async([source,label])=>{try{
+      const request=async()=>{
       const signal=AbortSignal.any?AbortSignal.any([ctl.signal,AbortSignal.timeout(25_000)]):ctl.signal;
       const response=await fetch('/api/search?source='+source+'&q='+encodeURIComponent(q),{credentials:'same-origin',headers:authHeaders(),signal});
       if(!response.ok)throw Error();
-      const data=await response.json();
+      return response.json();};
+      const data=await request().catch(error=>{if(source==='soundcloud'&&!ctl.signal.aborted)return request();throw error});
       bySource[source]=data.map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':'sc:')+JSON.stringify(x));
     }catch{failed.push(label)}finally{pending--;draw()}}));
   };
