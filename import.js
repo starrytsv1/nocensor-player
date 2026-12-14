@@ -1,19 +1,27 @@
 'use strict';
 
 const recordingText=s=>s.normalize('NFKC').toLocaleLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
-async function resolveImported(id){
+async function resolveImported(id,offline=false){
   const info=result(id),target=recordingText(label(id));
-  if(!info.artist)return null;
-  const onDevice=await getKeys().catch(()=>[]);
-  const local=[...onDevice,...tracks].find(item=>recordingText(label(item))===target);
-  if(local)return local;
-  if(!linked||!navigator.onLine)return null;
-  try{
-    const rows=await api('/api/search?q='+encodeURIComponent((info.artist+' '+info.title).slice(0,120)));
-    const exact=rows.find(x=>x.source==='library'?recordingText(x.title)===target:
-      recordingText(x.artist)===recordingText(info.artist)&&recordingText(x.title)===recordingText(info.title));
-    return exact?(exact.source==='library'?exact.name:(exact.source==='audius'?'au:':'sc:')+JSON.stringify(exact)):null;
-  }catch{return null}
+  const local=[...await getKeys().catch(()=>[]),...tracks].filter(item=>recordingText(label(item))===target);
+  if(local.length||!linked||!navigator.onLine||!info.artist)return offline?local:local[0]||null;
+  const artist=info.artist.split(/, | feat\. | ft\. /i)[0];
+  const title=info.title.replace(/\s*[(\[]feat\..*$/i,'');
+  const matches=new Map();
+  for(const query of new Set([info.artist+' '+info.title,artist+' '+title])){
+    let rows;
+    try{rows=await api('/api/search?q='+encodeURIComponent(query.slice(0,120)))}
+    catch(e){if(offline&&!matches.size)throw e;continue}
+    for(const x of rows){
+      const t=recordingText(x.title||''),a=recordingText(x.artist||'');
+      if(t!==target&&!(x.source!=='library'&&[recordingText(info.artist),recordingText(artist)].includes(a)&&[recordingText(info.title),recordingText(title)].includes(t)))continue;
+      const candidate=x.source==='library'?x.name:(x.source==='audius'?'au:':'sc:')+JSON.stringify(x);
+      if(!offline)return candidate;
+      if(x.downloadable!==false)matches.set(trackKey(candidate),candidate);
+    }
+    if(matches.size)break;
+  }
+  return offline?[...matches.values()].slice(0,3):null;
 }
 
 function importReference(source,title,artist){
