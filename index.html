@@ -208,7 +208,7 @@ async function api(route,options={}){
   return res.json();
 }
 function search(query='',selection=null){
-  clear('search','Поиск','Твои файлы, SoundCloud и Audius. У результата указан источник.');
+  clear('search','Поиск','Медиатека, SoundCloud и Audius.');
   const form=node('form','search'),input=node('input');input.type='search';input.placeholder='Исполнитель или название';input.maxLength=120;
   const submit=node('button','primary','Найти');submit.type='submit';form.append(input,submit);
   const filter=node('input');filter.type='checkbox';filter.style.width='auto';
@@ -217,27 +217,30 @@ function search(query='',selection=null){
   form.onsubmit=async e=>{
     e.preventDefault();const q=input.value.trim();if(!q)return;
     searchRequest?.abort();const ctl=new AbortController();searchRequest=ctl;
-    const words=q.toLocaleLowerCase().replace(/ё/g,'е').split(/\s+/);
-    const local=(await getKeys().catch(()=>[])).filter(n=>words.every(w=>label(n).toLocaleLowerCase().replace(/ё/g,'е').includes(w)));
-    if(searchRequest!==ctl||appView!=='search')return;
+    const requested=recordingText(q),words=requested.split(' ').filter(Boolean);
+    const pool=[...savedKeys.values(),...tracks,...Object.values(playlists).flat(),...Object.values(devicePlaylists).flat()];
+    const local=pool.filter(n=>typeof n==='string'&&(!selection||!n.startsWith('ref:'))&&words.every(w=>recordingText(label(n)).includes(w)));
     const choose=selection?id=>selection.replace(selection.id,id):undefined;
-    addRows(out,local,{choose,empty:linked?'Ищем музыку…':'В сохранённых файлах ничего не найдено.'});
-    if(!linked){summary.textContent='Поиск по файлам на этом устройстве.';return}
-    const bySource={library:[],soundcloud:[],audius:[]}, failed=[];let pending=3;
-    const requested=q.toLocaleLowerCase();
+    const bySource={library:[],soundcloud:[],audius:[]}, failed=[];let pending=linked?3:0;
     const variants=/remix|ремикс|slowed|sped up|nightcore|reverb|кавер|замедлен|караоке|пианино|\b(?:piano|cover|live|instrumental|karaoke|clean|edit|mashup)\b/giu;
     function relevance(id){
       const info=result(id), title=(info.title||label(id)).toLocaleLowerCase();
-      const text=(info.artist||'').toLocaleLowerCase()+' '+title;
+      const text=recordingText(label(id));
       const variant=[...title.matchAll(variants)].some(m=>!requested.includes(m[0].toLocaleLowerCase()));
-      return words.filter(w=>text.includes(w)).length*40+(title===requested?80:0)-(variant?125:0);
+      return words.filter(w=>text.includes(w)).length*40+(recordingText(title)===requested||text===requested?100:0)
+        +(savedKeys.has(trackKey(id))?60:0)+(info.downloadable===true?10:0)-(variant?180:0)
+        -(info.duration>0&&info.duration<=30?80:0)-(id.startsWith('ref:')?12:0);
     }
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
-      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])].filter(id=>!filter.checked||savedKeys.has(trackKey(id))||(!remoteItem(id)&&!id.startsWith("ref:"))||result(id).downloadable===true).sort((a,b)=>relevance(b)-relevance(a)),{choose,empty:pending?'Ищем музыку…':filter.checked?'Нет записей с подтверждённым скачиванием.':'По этому запросу ничего не найдено.'});
-      summary.textContent=pending?'Источники отвечают по очереди…':failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
+      const seen=new Set();
+      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])].filter(id=>!filter.checked||savedKeys.has(trackKey(id))||(!remoteItem(id)&&!id.startsWith("ref:"))||result(id).downloadable===true).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
+        const key=trackKey(id);if(seen.has(key))return false;seen.add(key);return true;
+      }),{choose,empty:pending?'Ищем музыку…':filter.checked?'Нет записей с подтверждённым скачиванием.':'По этому запросу ничего не найдено.'});
+      summary.textContent=!linked?'Поиск по медиатеке устройства':pending?'Ищу ещё · осталось источников '+pending:failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
-    filter.onchange=draw;
+    filter.onchange=draw;draw();
+    if(!linked)return;
     await Promise.all(Object.entries({library:'библиотека',soundcloud:'SoundCloud',audius:'Audius'}).map(async([source,label])=>{try{
       const request=async()=>{
       const signal=AbortSignal.any?AbortSignal.any([ctl.signal,AbortSignal.timeout(25_000)]):ctl.signal;
@@ -437,8 +440,10 @@ async function connect(){
       session=auth.session;mediaTicket=auth.media;
     }else if(!linked&&!t?.initData)return;
     linked=true;
-    const [lib,cloud]=await Promise.allSettled([api('/api/tracks'),api('/api/playlists')]);
-    if(lib.status==='fulfilled'&&Array.isArray(lib.value))tracks=lib.value;
+    if(appView==='search')app.querySelector('form')?.requestSubmit();
+    void api('/api/tracks').then(data=>{if(Array.isArray(data)){tracks=data;remember();if(appView==='home')home()}}).catch(()=>{});
+    const [cloud]=await Promise.allSettled([api('/api/playlists')]);
+
     if(cloud.status==='fulfilled'){playlists=safeObject(cloud.value);cloudPlaylistsReady=true;}
     else {cloudPlaylistsReady=false;notice('Сервер плейлистов не ответил. Скачанные треки остаются доступны.',true)}
     remember();if(appView==='home')home();
