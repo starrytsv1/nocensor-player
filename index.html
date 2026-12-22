@@ -160,6 +160,18 @@ function addRows(out,items,options={}){
     const saveButton=button('↓',()=>download(id),'glyph','Сохранить на устройство');
     main.append(state);
     if(!localItem(id)&&options.download!==false)row.append(saveButton);
+    if(!localItem(id)&&options.download!==false){
+      const attach=button('Мой файл',()=>{
+        const input=node('input');input.type='file';input.accept='audio/*,.mp3,.m4a,.flac,.wav,.aac,.ogg';
+        input.onchange=async()=>{
+          const file=input.files[0];if(!file||savedKeys.has(key)||downloads.get(key)?.busy)return;
+          if(!validExt.test(file.name)||!file.size)return notice('Выбери непустой аудиофайл.',true);
+          try{await storeAudio(id,file.slice(0,file.size,file.type));notice('Файл сохранён офлайн для «'+label(id)+'».')}
+          catch(e){notice(e.name==='QuotaExceededError'?'Недостаточно места на устройстве.':'Ошибка сохранения файла на устройстве.',true)}
+        };input.click();
+      },'pill attach-file','Привязать свой аудиофайл к '+label(id));
+      row.append(attach);
+    }
     row.dataset.offlineKey=key;
     saveButton.classList.add('offline-button');
     row.dataset.canDownload=String(info.downloadable!==false);
@@ -199,6 +211,8 @@ function search(query='',selection=null){
   clear('search','Поиск','Твои файлы, SoundCloud и Audius. У результата указан источник.');
   const form=node('form','search'),input=node('input');input.type='search';input.placeholder='Исполнитель или название';input.maxLength=120;
   const submit=node('button','primary','Найти');submit.type='submit';form.append(input,submit);
+  const filter=node('input');filter.type='checkbox';filter.style.width='auto';
+  const filterLabel=node('label','help',' Только доступные для скачивания');filterLabel.prepend(filter);app.append(filterLabel);
   const out=node('div','result'),summary=node('p','help');app.append(form,summary,out);input.focus();
   form.onsubmit=async e=>{
     e.preventDefault();const q=input.value.trim();if(!q)return;
@@ -220,9 +234,10 @@ function search(query='',selection=null){
     }
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
-      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])].sort((a,b)=>relevance(b)-relevance(a)),{choose,empty:pending?'Ищем музыку…':'По этому запросу ничего не найдено.'});
+      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])].filter(id=>!filter.checked||savedKeys.has(trackKey(id))||(!remoteItem(id)&&!id.startsWith("ref:"))||result(id).downloadable===true).sort((a,b)=>relevance(b)-relevance(a)),{choose,empty:pending?'Ищем музыку…':filter.checked?'Нет записей с подтверждённым скачиванием.':'По этому запросу ничего не найдено.'});
       summary.textContent=pending?'Источники отвечают по очереди…':failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
+    filter.onchange=draw;
     await Promise.all(Object.entries({library:'библиотека',soundcloud:'SoundCloud',audius:'Audius'}).map(async([source,label])=>{try{
       const request=async()=>{
       const signal=AbortSignal.any?AbortSignal.any([ctl.signal,AbortSignal.timeout(25_000)]):ctl.signal;
@@ -315,6 +330,8 @@ async function getBlob(id){
 function renderOffline(row){
   const key=row.dataset.offlineKey, saved=savedKeys.has(key), pending=downloads.get(key);
   const text=row.querySelector('.offline-state'), button=row.querySelector('.offline-button');
+  const attach=row.querySelector('.attach-file');
+  if(attach)attach.hidden=saved||!!pending?.busy||(!pending?.error&&row.dataset.canDownload!=='false');
   const unavailable=row.dataset.canDownload==='false';
   text.textContent=saved?'Сохранено офлайн':pending?.text||(unavailable?'Только онлайн':'');
   text.classList.toggle('offline-error',!!pending?.error&&!saved);
@@ -331,6 +348,14 @@ function refreshOffline(key){
     if(!key||row.dataset.offlineKey===key)renderOffline(row);
   }
 }
+async function storeAudio(id,blob){
+  const key=trackKey(id);
+  await useDB('readwrite',s=>s.put(blob,id));
+  const file=await getBlob(id);
+  if(!file?.size||file.size!==blob.size)throw Error('Не удалось проверить сохранённый файл.');
+  await file.slice(0,16).arrayBuffer();
+  savedKeys.set(key,id);downloads.delete(key);refreshOffline(key);
+}
 async function download(id){
   const key=trackKey(id);
   await indexed;
@@ -346,7 +371,7 @@ async function download(id){
     const candidates=id.startsWith('ref:')?await resolveImported(id,true):[id];
     let r;
     for(const candidate of candidates){
-      const cached=await getBlob(candidate);
+      const cached=await getBlob(candidate).catch(()=>null);
       if(cached?.size){r=new Response(cached);break}
       const item=result(candidate);
       if(item.downloadable===false)continue;
@@ -358,6 +383,7 @@ async function download(id){
     }
     if(!r)throw Error('Не нашёл доступный файл. Выбери запись через ⌕ или импортируй свой аудиофайл.');
     if(r.status===403)throw Error('Источник не предоставил файл для офлайна.');
+    if(r.status===502)throw Error('Источник не отдал оригинал. В поиске включи «Только доступные для скачивания» или выбери свой файл.');
     if(!r.ok)throw Error('Сервер не отдал файл (HTTP '+r.status+'). Попробуй ещё раз.');
     const size=Number(r.headers.get('content-length'));
     let raw;
@@ -379,9 +405,7 @@ async function download(id){
       signature[0]===255&&(signature[1]&224)===224?((signature[1]&6)===0?'audio/aac':'audio/mpeg'):raw.type;
     if(!type.startsWith('audio/'))throw Error('Источник вернул файл в неподдерживаемом формате.');
     update('Сохраняю на устройство…');
-    await useDB('readwrite',s=>s.put(raw.slice(0,raw.size,type),id));
-    if((await getBlob(id))?.size!==raw.size)throw Error('Не удалось проверить сохранённый файл.');
-    savedKeys.set(key,id);downloads.delete(key);refreshOffline(key);
+    await storeAudio(id,raw.slice(0,raw.size,type));
     notice('Сохранено на этом устройстве.');
   }catch(e){
     const msg=e.name==='QuotaExceededError'?'Недостаточно места на устройстве.':
@@ -397,7 +421,7 @@ $('file-input').onchange=async e=>{
   try{
     for(const file of files){
       const id='device:'+JSON.stringify({id:crypto.randomUUID(),title:file.name.replace(validExt,'')});
-      await useDB('readwrite',s=>s.put(file,id));savedKeys.set(trackKey(id),id);count++;
+      if(file.size){await storeAudio(id,file.slice(0,file.size,file.type));count++}
     }
     notice('Импортировано на это устройство: '+count+'. Файлы не отправлены на сервер.');
     if(appView==='home')home();
