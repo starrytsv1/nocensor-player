@@ -48,7 +48,7 @@ const own=(obj,key)=>Object.hasOwn(obj,key);
 const safeObject=x=>Object.assign(Object.create(null),x&&typeof x==='object'&&!Array.isArray(x)?x:{});
 const snapshot=readStore(snapshotKey,{});
 let tracks=Array.isArray(snapshot.tracks)?snapshot.tracks:[], playlists=safeObject(snapshot.playlists), devicePlaylists=safeObject(readStore(offlinePlaylistKey,{}));
-let linked=false, cloudPlaylistsReady=false, attemptedTelegram=false, appView='home', queue=[], position=-1, playableId=0, objectUrl='', saving=Promise.resolve(), searchRequest, session='', mediaTicket='';
+let linked=false, cloudPlaylistsReady=false, appView='home', queue=[], position=-1, playableId=0, objectUrl='', saving=Promise.resolve(), searchRequest, session='', mediaTicket='';
 const validExt=/\.(mp3|m4a|aac|wav|ogg|flac)$/i;
 function node(tag,cls,text){let e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
 function button(text,fn,cls='pill',label){let e=node('button',cls,text);e.type='button';if(label)e.setAttribute('aria-label',label);e.onclick=fn;return e}
@@ -430,28 +430,57 @@ $('file-input').onchange=async e=>{
     if(appView==='home')home();
   }catch{notice('Импортировано: '+count+'. Другие файлы не сохранились, проверь свободное место.',true)}
 };
-async function connect(){
-  if(!navigator.onLine)return;
+const launchData=new URLSearchParams(location.hash.slice(1)).get('tgWebAppData');
+let connecting=false,retryTimer;
+async function connect(attempt=0){
+  const initData=window.Telegram?.WebApp?.initData||launchData;
+  if(connecting||!navigator.onLine||!initData)return;
+  clearTimeout(retryTimer);connecting=true;
+  notice(attempt?'Повторное подключение…':'Подключаю медиатеку…');
   try{
-    const t=window.Telegram?.WebApp;
-    if(t?.initData&&!attemptedTelegram){
-      attemptedTelegram=true;t.ready();
-      const auth=await api('/api/session',{method:'POST',headers:{authorization:'Telegram '+t.initData}});
-      session=auth.session;mediaTicket=auth.media;
-    }else if(!linked&&!t?.initData)return;
-    linked=true;
+    const auth=await api('/api/session',{method:'POST',headers:{authorization:'Telegram '+initData},signal:AbortSignal.timeout(75000)});
+    session=auth.session;mediaTicket=auth.media;linked=true;notice('');
+    if(appView==='home')home();
     if(appView==='search')app.querySelector('form')?.requestSubmit();
     void api('/api/tracks').then(data=>{if(Array.isArray(data)){tracks=data;remember();if(appView==='home')home()}}).catch(()=>{});
-    const [cloud]=await Promise.allSettled([api('/api/playlists')]);
+    let data;
+    try{data=await api('/api/playlists')}
+    catch{
+      cloudPlaylistsReady=false;
 
-    if(cloud.status==='fulfilled'){playlists=safeObject(cloud.value);cloudPlaylistsReady=true;}
-    else {cloudPlaylistsReady=false;notice('Сервер плейлистов не ответил. Скачанные треки остаются доступны.',true)}
+      if(appView==='home')home();
+      notice('Облачная база недоступна. Поиск и локальные плейлисты работают. ',true);$('notice').append(button('Обновить',()=>connect()));
+      if(attempt<3)retryTimer=setTimeout(()=>connect(attempt+1),15000*(attempt+1));
+      return;
+    }
+    playlists=safeObject(data);cloudPlaylistsReady=true;
     remember();if(appView==='home')home();
-  }catch{attemptedTelegram=false;if(window.Telegram?.WebApp?.initData)notice('Не удалось подключиться. Сохранённые треки доступны.',true)}
+  }catch(error){
+    if(error.message==='403'){linked=false;notice('Telegram не подтвердил вход. Закрой плеер и открой его из бота.',true);return}
+    if(attempt<3){
+      notice('Сервер запускается. Повторю автоматически…');
+      retryTimer=setTimeout(()=>connect(attempt+1),2000*(attempt+1));
+    }else{
+      notice('Не удалось загрузить медиатеку. ',true);
+      $('notice').append(button('Повторить',()=>connect()));
+    }
+  }finally{connecting=false}
 }
 $('home').onclick=home;home();renderTransport();
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
-if(window.Telegram?.WebApp?.initData)void connect();
-else if(navigator.onLine){const t=node('script');t.src='https://telegram.org/js/telegram-web-app.js';t.async=true;t.onload=connect;document.head.append(t)}
-addEventListener('online',()=>{attemptedTelegram=false;void connect()});
+function ready(){
+  try{window.Telegram?.WebApp?.ready()}catch{}
+  if(!linked)void connect();
+}
+if(launchData){
+  try{window.TelegramWebviewProxy?.postEvent('web_app_ready','{}')}catch{}
+  try{window.webkit?.messageHandlers?.performAction?.postMessage(JSON.stringify({eventName:'web_app_ready',eventData:{}}))}catch{}
+}
+ready();
+if(!window.Telegram?.WebApp&&navigator.onLine){
+  const t=node('script');t.src='https://telegram.org/js/telegram-web-app.js';t.async=true;t.onload=ready;
+  t.onerror=()=>{if(!launchData&&!linked)notice('Нет данных Telegram. Открой плеер через кнопку бота.',true)};
+  document.head.append(t);
+}
+addEventListener('online',()=>void connect());
 </script></body></html>

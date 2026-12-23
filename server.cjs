@@ -286,7 +286,7 @@ async function handle(req,res) {
   if(u.pathname==='/api/playlists') {
     if(req.method==='GET') {
       try{return json(res,200,await readState());}
-      catch{return json(res,503,{error:'Playlist storage unavailable'});}
+      catch(e){console.error('Playlist DB',e.code||e.name);return json(res,503,{error:'Playlist storage unavailable'});}
     }
     if(req.method==='POST') {
       const state=await requestJSON(req);validatePlaylists(state);
