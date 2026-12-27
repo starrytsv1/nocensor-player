@@ -133,7 +133,7 @@ function importScreen(){
         read.disabled=true;
         await previewGroups(async()=>{
           if(!linked)throw Error('Для чтения ссылки открой плеер из Telegram с интернетом.');
-          const response=await fetch('/api/import/soundcloud',{method:'POST',headers:authHeaders({'content-type':'application/json'}),body:JSON.stringify({url:input.value.trim()}),signal:AbortSignal.timeout(55000)});
+          const response=await serverFetch('/api/import/soundcloud',{method:'POST',headers:authHeaders({'content-type':'application/json'}),body:JSON.stringify({url:input.value.trim()}),signal:AbortSignal.timeout(55000)});
           const set=await response.json();if(!response.ok)throw Error(set.error||'Источник не ответил.');
           return [{name:set.name,ids:set.tracks.map(x=>'sc:'+JSON.stringify(x)),skipped:set.skipped}];
         });read.disabled=false;

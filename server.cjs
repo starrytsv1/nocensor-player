@@ -178,6 +178,14 @@ async function handle(req,res) {
   const u=new URL(req.url,'http://localhost');
   res.setHeader('Cache-Control','no-store');
   res.setHeader('Referrer-Policy','no-referrer');
+  if(req.headers.origin==='https://nocensor-go.onrender.com'){
+    res.setHeader('Access-Control-Allow-Origin',req.headers.origin);
+    res.setHeader('Vary','Origin');
+    if(req.method==='OPTIONS'){
+      res.writeHead(204,{'Access-Control-Allow-Methods':'GET,POST,HEAD','Access-Control-Allow-Headers':'Authorization,Content-Type,Range','Access-Control-Max-Age':'3600'});
+      return res.end();
+    }
+  }
   if(staticFiles.has(u.pathname)){
     if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'Method not allowed'});
     const [file,type]=staticFiles.get(u.pathname), p=path.join(__dirname,file), stat=await fs.promises.stat(p);
