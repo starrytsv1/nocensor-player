@@ -90,6 +90,19 @@ function rank(items,q) {
 const searchCache=new Map();
 const audiusCache=new Map();
 const audiusEnabled=process.env.ENABLE_AUDIUS!=='false';
+async function commons(q){
+  const params=new URLSearchParams({action:'query',generator:'search',gsrnamespace:6,gsrsearch:'filetype:audio '+q,gsrlimit:5,prop:'imageinfo',iiprop:'url|mime',format:'json'});
+  const response=await fetch('https://commons.wikimedia.org/w/api.php?'+params.toString().replaceAll('+','%20'),{headers:{'User-Agent':'NoCensorPlayer/1.0 (https://github.com/starrytsv1/nocensor-player)'},signal:AbortSignal.timeout(10000)});
+  const json=await response.json();
+  if(!response.ok||json.error)throw Error('Commons unavailable');
+  return Object.values(json.query?.pages||{}).flatMap(page=>{
+    const info=page.imageinfo?.[0];
+    if(!(info?.mime?.startsWith('audio/')||info?.mime==='application/ogg')||!info.url.startsWith('https://upload.wikimedia.org/wikipedia/commons/'))return [];
+    const audio=new URL(info.url);
+    if(!/\.(mp3|wav|m4a)$/i.test(audio.pathname))audio.pathname=audio.pathname.replace('/commons/','/commons/transcoded/')+'/'+audio.pathname.split('/').pop()+'.mp3';
+    return [{title:page.title.slice(5).replace(/\.[^.]+$/,''),artist:'',source:'commons',url:'https://commons.wikimedia.org/?curid='+page.pageid,audio:audio.href,original:info.url,downloadable:true}];
+  });
+}
 async function audius(q) {
   if(!audiusEnabled) return [];
   const k=normalize(q), cached=audiusCache.get(k);
@@ -281,6 +294,10 @@ async function handle(req,res) {
     const local=allFiles().filter(name=>words.every(w=>normalize(name).includes(w))).map(name=>
       ({name,source:'library',artist:'',title:name.replace(/\.[^.]+$/,''),duration:0}));
     const source=u.searchParams.get('source');
+    if(source==='commons'){
+      try{return json(res,200,rank(await commons(q),q))}
+      catch{return json(res,502,{error:'Commons unavailable'})}
+    }
     if(source==='library') return json(res,200,rank(local,q));
     if(source==='soundcloud'||source==='audius') {
       try{return json(res,200,rank(await (source==='soundcloud'?soundcloud(q):audius(q)),q));}

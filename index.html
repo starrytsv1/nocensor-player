@@ -15,7 +15,7 @@ html,body,button,a,input{touch-action:pan-x pan-y}
 input,textarea,select{font-size:16px!important}
 .row{display:flex;flex-wrap:wrap;align-items:center}
 .row .track{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}
-</style>
+body:has(input[type=search]:focus) footer{display:none} form.search{scroll-margin-top:16px}</style>
 <script>
 for(const event of ['gesturestart','gesturechange'])document.addEventListener(event,e=>e.preventDefault(),{passive:false});
 </script>
@@ -57,10 +57,16 @@ function button(text,fn,cls='pill',label){let e=node('button',cls,text);e.type='
 function notice(text,isError=false){$('notice').textContent=text;$('notice').toggleAttribute('data-error',isError)}
 function remember(){writeStore(snapshotKey,{tracks,playlists})}
 function localItem(n){return typeof n==='string'&&n.startsWith('device:')}
-function remoteItem(n){return n.startsWith('sc:')||n.startsWith('au:')}
+function remoteItem(n){return n.startsWith('wm:')||n.startsWith('sc:')||n.startsWith('au:')}
 function result(n){if(remoteItem(n)||localItem(n)||n.startsWith('ref:')){try{return JSON.parse(n.slice(n.indexOf(':')+1))}catch{}}return{}}
 function label(n){const a=result(n);return a.title?(a.artist?a.artist+' — ':'')+a.title:n.replace(validExt,'')}
+function commonsAudio(id,original=false){
+  const src=result(id)[original?'original':'audio'];
+  if(!src?.startsWith('https://upload.wikimedia.org/wikipedia/commons/'))throw Error('Некорректный адрес аудио');
+  return src;
+}
 function mediaUrl(n, nativeHls=true){
+  if(n.startsWith('wm:'))return commonsAudio(n);
   if(n.startsWith('au:')){const id=result(n).id;return /^[A-Za-z0-9]{2,24}$/.test(id||'')?backend+'/audius-stream?id='+id+'&ticket='+encodeURIComponent(mediaTicket||''):''}
   const url=n.startsWith('sc:')?(nativeHls&&audio.canPlayType('application/vnd.apple.mpegurl')?'/hls?url=':'/stream?url=')+encodeURIComponent(result(n).url):'/audio?name='+encodeURIComponent(n);
   return backend+url+(mediaTicket?'&ticket='+encodeURIComponent(mediaTicket):'');
@@ -122,6 +128,7 @@ audio.addEventListener('waiting',()=>{$('status').textContent='Загрузка�
 for(const event of ['timeupdate','loadedmetadata','durationchange'])audio.addEventListener(event,renderTransport);
 audio.addEventListener('error',async()=>{const id=queue[position],n=playableId;
   if(!id)return;
+  if(id.startsWith('wm:')&&!objectUrl&&audio.getAttribute('src')===commonsAudio(id)&&commonsAudio(id,true)!==commonsAudio(id))return startAudio(commonsAudio(id,true));
   if(id.startsWith('sc:')&&audio.getAttribute('src')?.startsWith(backend+'/hls?'))return startAudio(mediaUrl(id,false));
   if(!localItem(id)&&!objectUrl){const b=await getBlob(id).catch(()=>null);if(n!==playableId)return;
     if(b&&!objectUrl)return startAudio(URL.createObjectURL(b),true);}
@@ -154,7 +161,7 @@ function addRows(out,items,options={}){
   items.forEach((id,i)=>{
     const info=result(id),row=node('div','row'),main=button('' ,()=>play(items,i),'track');
     main.append(node('span','label',label(id)));
-    if(remoteItem(id))main.append(node('small','',((id.startsWith('au:')?'Audius':'SoundCloud')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
+    if(remoteItem(id))main.append(node('small','',((id.startsWith('wm:')?'Wikimedia Commons':id.startsWith('au:')?'Audius':'SoundCloud')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
     if(localItem(id))main.append(node('small','','На этом устройстве'));
     if(id.startsWith('ref:')){
       const find=()=>search(label(id),options.replace?{id,replace:options.replace}:null);
@@ -182,7 +189,7 @@ function addRows(out,items,options={}){
     saveButton.classList.add('offline-button');
     row.dataset.canDownload=String(info.downloadable!==false);
     renderOffline(row);
-    if(remoteItem(id)&&/^https:\/\/(soundcloud\.com|audius\.co)\//.test(info.url||'')){
+    if(remoteItem(id)&&/^https:\/\/(soundcloud\.com|audius\.co|commons\.wikimedia\.org)\//.test(info.url||'')){
       const source=node('a','more','Источник');source.href=info.url;source.target='_blank';source.rel='noopener noreferrer';row.append(source);
     }
     if(options.choose)row.append(button('Выбрать',()=>options.choose(id),'pill'));
@@ -214,20 +221,28 @@ async function api(route,options={}){
   return res.json();
 }
 function search(query='',selection=null){
-  clear('search','Поиск','Медиатека, SoundCloud и Audius.');
+  clear('search','Поиск','Медиатека, Audius и Wikimedia Commons.');
   const form=node('form','search'),input=node('input');input.type='search';input.placeholder='Исполнитель или название';input.maxLength=120;
   const submit=node('button','primary','Найти');submit.type='submit';form.append(input,submit);
-  const filter=node('input');filter.type='checkbox';filter.style.width='auto';
+  const filter=node('input');filter.type='checkbox';filter.checked=true;filter.style.width='auto';
   const filterLabel=node('label','help',' Только доступные для скачивания');filterLabel.prepend(filter);app.append(filterLabel);
-  const out=node('div','result'),summary=node('p','help');app.append(form,summary,out);input.focus();
+  const out=node('div','result'),summary=node('p','help');app.append(form,summary,out);
+  window.scrollTo(0,0);
+  const reveal=()=>{
+    if(document.activeElement!==input)return;
+    const rect=input.getBoundingClientRect(),v=window.visualViewport;
+    if(rect.bottom>(v?.height||innerHeight)+(v?.offsetTop||0)-12||rect.top<(v?.offsetTop||0))input.scrollIntoView({block:'center'});
+  };
+  input.onfocus=()=>{window.visualViewport?.addEventListener('resize',reveal);setTimeout(reveal,350)};
+  input.onblur=()=>window.visualViewport?.removeEventListener('resize',reveal);
   form.onsubmit=async e=>{
-    e.preventDefault();const q=input.value.trim();if(!q)return;
+    e.preventDefault();input.blur();const q=input.value.trim();if(!q)return;
     searchRequest?.abort();const ctl=new AbortController();searchRequest=ctl;
     const requested=recordingText(q),words=requested.split(' ').filter(Boolean);
     const pool=[...savedKeys.values(),...tracks,...Object.values(playlists).flat(),...Object.values(devicePlaylists).flat()];
     const local=pool.filter(n=>typeof n==='string'&&(!selection||!n.startsWith('ref:'))&&words.every(w=>recordingText(label(n)).includes(w)));
     const choose=selection?id=>selection.replace(selection.id,id):undefined;
-    const bySource={library:[],soundcloud:[],audius:[]}, failed=[];let pending=linked?3:0;
+    const bySource={library:[],commons:[],audius:[]}, failed=[];let pending=linked?3:0;
     const variants=/remix|ремикс|slowed|sped up|nightcore|reverb|кавер|замедлен|караоке|пианино|\b(?:piano|cover|live|instrumental|karaoke|clean|edit|mashup)\b/giu;
     function relevance(id){
       const info=result(id), title=(info.title||label(id)).toLocaleLowerCase();
@@ -240,21 +255,21 @@ function search(query='',selection=null){
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
       const seen=new Set();
-      addRows(out,[...new Set([...local,...bySource.library,...bySource.soundcloud,...bySource.audius])].filter(id=>!filter.checked||savedKeys.has(trackKey(id))||(!remoteItem(id)&&!id.startsWith("ref:"))||result(id).downloadable===true).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
+      addRows(out,[...new Set([...local,...bySource.library,...bySource.commons,...bySource.audius])].filter(id=>!filter.checked||savedKeys.has(trackKey(id))||(!remoteItem(id)&&!id.startsWith("ref:"))||result(id).downloadable===true).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
         const key=trackKey(id);if(seen.has(key))return false;seen.add(key);return true;
       }),{choose,empty:pending?'Ищем музыку…':filter.checked?'Нет записей с подтверждённым скачиванием.':'По этому запросу ничего не найдено.'});
       summary.textContent=!linked?'Поиск по медиатеке устройства':pending?'Ищу ещё · осталось источников '+pending:failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
     filter.onchange=draw;draw();
     if(!linked)return;
-    await Promise.all(Object.entries({library:'библиотека',soundcloud:'SoundCloud',audius:'Audius'}).map(async([source,label])=>{try{
+    await Promise.all(Object.entries({library:'библиотека',commons:'Wikimedia Commons',audius:'Audius'}).map(async([source,label])=>{try{
       const request=async()=>{
       const signal=AbortSignal.any?AbortSignal.any([ctl.signal,AbortSignal.timeout(25_000)]):ctl.signal;
       const response=await serverFetch('/api/search?source='+source+'&q='+encodeURIComponent(q),{credentials:'same-origin',headers:authHeaders(),signal});
       if(!response.ok)throw Error();
       return response.json();};
-      const data=await request().catch(error=>{if(source==='soundcloud'&&!ctl.signal.aborted)return request();throw error});
-      bySource[source]=data.map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':'sc:')+JSON.stringify(x));
+      const data=await request();
+      bySource[source]=data.map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':'wm:')+JSON.stringify(x));
     }catch{failed.push(label)}finally{pending--;draw()}}));
   };
   if(query){input.value=query.slice(0,120);form.requestSubmit()}
@@ -385,7 +400,8 @@ async function download(id){
       const item=result(candidate);
       if(item.downloadable===false)continue;
       const url=candidate.startsWith('au:')?'/api/download?id='+encodeURIComponent(item.id):candidate.startsWith('sc:')?'/api/download?url='+encodeURIComponent(item.url):mediaUrl(candidate);
-      r=await serverFetch(url,{credentials:'same-origin',headers:authHeaders(),signal:AbortSignal.timeout(150_000)});
+      r=await serverFetch(url,{credentials:'same-origin',headers:candidate.startsWith('wm:')?{}:authHeaders(),signal:AbortSignal.timeout(150_000)});
+      if(!r.ok&&candidate.startsWith('wm:'))r=await fetch(commonsAudio(candidate,true),{credentials:'omit',signal:AbortSignal.timeout(150000)});
       if(r.ok)break;
       if(r.status===403&&/authorization required/i.test(await r.text()))throw Error('Сессия истекла. Открой плеер заново из Telegram.');
       if(![403,404,502].includes(r.status))break;
