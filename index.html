@@ -57,8 +57,8 @@ function button(text,fn,cls='pill',label){let e=node('button',cls,text);e.type='
 function notice(text,isError=false){$('notice').textContent=text;$('notice').toggleAttribute('data-error',isError)}
 function remember(){writeStore(snapshotKey,{tracks,playlists})}
 function localItem(n){return typeof n==='string'&&n.startsWith('device:')}
-function remoteItem(n){return n.startsWith('wm:')||n.startsWith('sc:')||n.startsWith('au:')}
-function result(n){if(remoteItem(n)||localItem(n)||n.startsWith('ref:')){try{return JSON.parse(n.slice(n.indexOf(':')+1))}catch{}}return{}}
+function remoteItem(n){return n.startsWith('wm:')||n.startsWith('au:')}
+function result(n){if(remoteItem(n)||localItem(n)||/^(sc|ref):/.test(n)){try{return JSON.parse(n.slice(n.indexOf(':')+1))}catch{}}return{}}
 function label(n){const a=result(n);return a.title?(a.artist?a.artist+' — ':'')+a.title:n.replace(validExt,'')}
 function commonsAudio(id,original=false){
   const src=result(id)[original?'original':'audio'];
@@ -68,7 +68,7 @@ function commonsAudio(id,original=false){
 function mediaUrl(n, nativeHls=true){
   if(n.startsWith('wm:'))return commonsAudio(n);
   if(n.startsWith('au:')){const id=result(n).id;return /^[A-Za-z0-9]{2,24}$/.test(id||'')?backend+'/audius-stream?id='+id+'&ticket='+encodeURIComponent(mediaTicket||''):''}
-  const url=n.startsWith('sc:')?(nativeHls&&audio.canPlayType('application/vnd.apple.mpegurl')?'/hls?url=':'/stream?url=')+encodeURIComponent(result(n).url):'/audio?name='+encodeURIComponent(n);
+  const url='/audio?name='+encodeURIComponent(n);
   return backend+url+(mediaTicket?'&ticket='+encodeURIComponent(mediaTicket):'');
 }
 function authHeaders(base={}){return {...base,...(session?{authorization:'NoCensor '+session}:{})}}
@@ -94,14 +94,6 @@ function startAudio(source,object=false){
 async function play(items,i) {
   if(!items[i])return;
   await indexed;
-  if(items[i].startsWith('ref:')&&!savedKeys.has(trackKey(items[i]))){
-    const id=items[i],generation=++playableId;
-    audio.pause();queue=items;position=i;prepare(id);
-    const matched=await resolveImported(id);
-    if(generation!==playableId)return;
-    if(matched){const resolved=[...items];resolved[i]=matched;return play(resolved,i)}
-    $('status').textContent='Выбери запись через поиск';return;
-  }
   queue=items;position=i;const n=queue[i],request=++playableId;prepare(n);
   if(appView!=='downloads'&&!savedKeys.has(trackKey(n))&&!localItem(n)&&navigator.onLine&&linked){
     startAudio(mediaUrl(n));return;
@@ -129,7 +121,6 @@ for(const event of ['timeupdate','loadedmetadata','durationchange'])audio.addEve
 audio.addEventListener('error',async()=>{const id=queue[position],n=playableId;
   if(!id)return;
   if(id.startsWith('wm:')&&!objectUrl&&audio.getAttribute('src')===commonsAudio(id)&&commonsAudio(id,true)!==commonsAudio(id))return startAudio(commonsAudio(id,true));
-  if(id.startsWith('sc:')&&audio.getAttribute('src')?.startsWith(backend+'/hls?'))return startAudio(mediaUrl(id,false));
   if(!localItem(id)&&!objectUrl){const b=await getBlob(id).catch(()=>null);if(n!==playableId)return;
     if(b&&!objectUrl)return startAudio(URL.createObjectURL(b),true);}
   $('status').textContent='Трек недоступен. Попробуй ещё раз.';renderTransport();
@@ -137,17 +128,18 @@ audio.addEventListener('error',async()=>{const id=queue[position],n=playableId;
 seek.oninput=()=>{if(!seek.disabled)audio.currentTime=Number(seek.value)};
 function clear(view,title,subtitle){appView=view;app.replaceChildren(node('h1','',title));if(subtitle)app.append(node('p','intro muted',subtitle))}
 function tile(title,subtitle,go){const e=button('',go,'tile');e.append(node('strong','',title),node('span','more',subtitle));return e}
+function usable(id){return savedKeys.has(trackKey(id))||(!/^(ref|sc):/.test(id)&&(!remoteItem(id)||result(id).downloadable===true))}
 function home(){
   clear('home','Моя музыка',linked?'Личная коллекция, поиск и плейлисты.':'Слушай сохранённые файлы. Для поиска онлайн открой плеер из Telegram.');
   const actions=node('div','actions');
-  actions.append(button('Поиск',()=>search(),'primary'),button('Перенести плейлист',importScreen),button('Импорт аудиофайлов',()=>$('file-input').click()),button('Новый плейлист',newList));
+  actions.append(button('Поиск',()=>search(),'primary'),button('Импорт аудиофайлов',()=>$('file-input').click()),button('Новый плейлист',newList));
   app.append(actions,node('h2','','Библиотека'));
   const tiles=node('div','tiles');
   tiles.append(tile('Скачанные','На этом устройстве',async()=>showList('Скачанные',await getKeys().catch(()=>[]))));
-  const all=[...new Map([...tracks,...Object.values(playlists).flat(),...Object.values(devicePlaylists).flat(),...savedKeys.values()].filter(x=>typeof x==='string').map(x=>[trackKey(x),x])).values()];
+  const all=[...new Map([...tracks,...Object.values(playlists).flat(),...Object.values(devicePlaylists).flat(),...savedKeys.values()].filter(x=>typeof x==='string'&&usable(x)).map(x=>[trackKey(x),x])).values()];
   tiles.append(tile('Все треки',all.length+' в коллекции',()=>showList('Все треки',all)));
-  for(const [k,v] of Object.entries(playlists))if(Array.isArray(v))tiles.append(tile(k,v.length+' треков · Telegram',()=>showList(k,v,'cloud')));
-  for(const [k,v] of Object.entries(devicePlaylists))if(Array.isArray(v))tiles.append(tile(k,v.length+' треков · устройство',()=>showList(k,v,'local')));
+  for(const [k,v] of Object.entries(playlists))if(Array.isArray(v)&&(!v.length||v.some(usable)))tiles.append(tile(k,v.filter(usable).length+' треков · Telegram',()=>showList(k,v,'cloud')));
+  for(const [k,v] of Object.entries(devicePlaylists))if(Array.isArray(v)&&(!v.length||v.some(usable)))tiles.append(tile(k,v.filter(usable).length+' треков · устройство',()=>showList(k,v,'local')));
   app.append(tiles);
   if(backend){
     const old=button('Файлы на прежнем адресе',()=>{location.href=backend+'/'},'pill');
@@ -161,13 +153,9 @@ function addRows(out,items,options={}){
   items.forEach((id,i)=>{
     const info=result(id),row=node('div','row'),main=button('' ,()=>play(items,i),'track');
     main.append(node('span','label',label(id)));
-    if(remoteItem(id))main.append(node('small','',((id.startsWith('wm:')?'Wikimedia Commons':id.startsWith('au:')?'Audius':'SoundCloud')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
+    if(remoteItem(id))main.append(node('small','',((id.startsWith('wm:')?'Wikimedia Commons':'Audius')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
     if(localItem(id))main.append(node('small','','На этом устройстве'));
-    if(id.startsWith('ref:')){
-      const find=()=>search(label(id),options.replace?{id,replace:options.replace}:null);
-      main.append(node('small','',info.source+(savedKeys.has(trackKey(id))?'':' · поиск записи при запуске')));
-      row.append(button('▶',()=>play(items,i),'glyph','Подобрать и воспроизвести '+label(id)),main,button('⌕',find,'glyph','Найти запись '+label(id)));
-    }else row.append(button('▶',()=>play(items,i),'glyph','Воспроизвести '+label(id)),main);
+    row.append(button('▶',()=>play(items,i),'glyph','Воспроизвести '+label(id)),main);
     const key=trackKey(id);
     const state=node('small','offline-state');
     const saveButton=button('↓',()=>download(id),'glyph','Сохранить на устройство');
@@ -189,7 +177,7 @@ function addRows(out,items,options={}){
     saveButton.classList.add('offline-button');
     row.dataset.canDownload=String(info.downloadable!==false);
     renderOffline(row);
-    if(remoteItem(id)&&/^https:\/\/(soundcloud\.com|audius\.co|commons\.wikimedia\.org)\//.test(info.url||'')){
+    if(remoteItem(id)&&/^https:\/\/(audius\.co|commons\.wikimedia\.org)\//.test(info.url||'')){
       const source=node('a','more','Источник');source.href=info.url;source.target='_blank';source.rel='noopener noreferrer';row.append(source);
     }
     if(options.choose)row.append(button('Выбрать',()=>options.choose(id),'pill'));
@@ -204,14 +192,14 @@ function showList(name,items,kind){
   const bar=node('form','search'),input=node('input');input.type='search';input.placeholder='Поиск в подборке';bar.append(input);
   bar.onsubmit=e=>e.preventDefault();
   const out=node('div','result');app.append(bar,out);
-  const draw=()=>{const filtered=items.filter(x=>label(x).toLocaleLowerCase().includes(input.value.trim().toLocaleLowerCase()));
+  const draw=()=>{const filtered=items.filter(x=>usable(x)&&label(x).toLocaleLowerCase().includes(input.value.trim().toLocaleLowerCase()));
     addRows(out,filtered,{download:name!=='Скачанные',replace:kind?async(from,to)=>{
       if(kind==='cloud'&&localItem(to))return notice('Файл с устройства можно сохранить в локальный плейлист.',true);
       if(await changeList(kind,name,arr=>{for(let i=0;i<arr.length;i++)if(arr[i]===from)arr[i]=to})){
         showList(name,(kind==='local'?devicePlaylists:playlists)[name],kind);notice('Запись выбрана.');
       }
-    }:null,onMove:kind&&!input.value?i=>changeList(kind,name,arr=>{[arr[i-1],arr[i]]=[arr[i],arr[i-1]]}).then(ok=>ok&&showList(name,(kind==='local'?devicePlaylists:playlists)[name],kind)):null,
-      onRemove:kind&&!input.value?i=>changeList(kind,name,arr=>arr.splice(i,1)).then(ok=>ok&&showList(name,(kind==='local'?devicePlaylists:playlists)[name],kind)):null});
+    }:null,onMove:kind&&!input.value&&items.every(usable)?i=>changeList(kind,name,arr=>{[arr[i-1],arr[i]]=[arr[i],arr[i-1]]}).then(ok=>ok&&showList(name,(kind==='local'?devicePlaylists:playlists)[name],kind)):null,
+      onRemove:kind&&!input.value&&items.every(usable)?i=>changeList(kind,name,arr=>arr.splice(i,1)).then(ok=>ok&&showList(name,(kind==='local'?devicePlaylists:playlists)[name],kind)):null});
   };
   input.oninput=draw;draw();
 }
@@ -234,11 +222,9 @@ async function directCommons(q,signal){
   });
 }
 function search(query='',selection=null){
-  clear('search','Поиск','Медиатека, Audius и Wikimedia Commons.');
+  clear('search','Поиск','Только записи для скачивания · Audius, Wikimedia Commons и твои файлы.');
   const form=node('form','search'),input=node('input');input.type='search';input.placeholder='Исполнитель или название';input.maxLength=120;
   const submit=node('button','primary','Найти');submit.type='submit';form.append(input,submit);
-  const filter=node('input');filter.type='checkbox';filter.checked=true;filter.style.width='auto';
-  const filterLabel=node('label','help',' Только доступные для скачивания');filterLabel.prepend(filter);app.append(filterLabel);
   const out=node('div','result'),summary=node('p','help');app.append(form,summary,out);
   window.scrollTo(0,0);
   const reveal=()=>{
@@ -268,12 +254,12 @@ function search(query='',selection=null){
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
       const seen=new Set();
-      addRows(out,[...new Set([...local,...bySource.library,...bySource.commons,...bySource.audius])].filter(id=>!filter.checked||savedKeys.has(trackKey(id))||(!remoteItem(id)&&!id.startsWith("ref:"))||result(id).downloadable===true).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
+      addRows(out,[...new Set([...local,...bySource.library,...bySource.commons,...bySource.audius])].filter(usable).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
         const key=trackKey(id);if(seen.has(key))return false;seen.add(key);return true;
-      }),{choose,empty:pending?'Ищем музыку…':filter.checked?'Нет записей с подтверждённым скачиванием.':'По этому запросу ничего не найдено.'});
+      }),{choose,empty:pending?'Ищем музыку…':'Нет записей с подтверждённым скачиванием.'});
       summary.textContent=!linked?'Поиск по медиатеке устройства':pending?'Ищу ещё · осталось источников '+pending:failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
-    filter.onchange=draw;draw();
+    draw();
     if(!linked)return;
     await Promise.all(Object.entries({library:'библиотека',commons:'Wikimedia Commons',audius:'Audius'}).map(async([source,label])=>{try{
       const request=async()=>{
@@ -361,7 +347,7 @@ const getKeys=()=>useDB('readonly',s=>s.getAllKeys());
 const savedKeys=new Map(), downloads=new Map();
 const indexed=getKeys().then(keys=>{
   for(const id of keys)savedKeys.set(trackKey(id),id);
-  refreshOffline();
+  refreshOffline();if(appView==="home")home();
 }).catch(()=>{});
 async function getBlob(id){
   await indexed;
@@ -408,14 +394,14 @@ async function download(id){
   update('Запрашиваю файл…');
   notice('Сохраняю «'+label(id)+'»…');
   try{
-    const candidates=id.startsWith('ref:')?await resolveImported(id,true):[id];
+    const candidates=[id];
     let r;
     for(const candidate of candidates){
       const cached=await getBlob(candidate).catch(()=>null);
       if(cached?.size){r=new Response(cached);break}
       const item=result(candidate);
       if(item.downloadable===false)continue;
-      const url=candidate.startsWith('au:')?'/api/download?id='+encodeURIComponent(item.id):candidate.startsWith('sc:')?'/api/download?url='+encodeURIComponent(item.url):mediaUrl(candidate);
+      const url=candidate.startsWith('au:')?'/api/download?id='+encodeURIComponent(item.id):mediaUrl(candidate);
       r=await serverFetch(url,{credentials:'same-origin',headers:candidate.startsWith('wm:')?{}:authHeaders(),signal:AbortSignal.timeout(150_000)});
       if(!r.ok&&candidate.startsWith('wm:'))r=await fetch(commonsAudio(candidate,true),{credentials:'omit',signal:AbortSignal.timeout(150000)});
       if(r.ok)break;
@@ -424,7 +410,7 @@ async function download(id){
     }
     if(!r)throw Error('Не нашёл доступный файл. Выбери запись через ⌕ или импортируй свой аудиофайл.');
     if(r.status===403)throw Error('Источник не предоставил файл для офлайна.');
-    if(r.status===502)throw Error('Источник не отдал оригинал. В поиске включи «Только доступные для скачивания» или выбери свой файл.');
+    if(r.status===502)throw Error('Источник не отдал оригинал. Выбери свой файл.');
     if(!r.ok)throw Error('Сервер не отдал файл (HTTP '+r.status+'). Попробуй ещё раз.');
     const size=Number(r.headers.get('content-length'));
     let raw;

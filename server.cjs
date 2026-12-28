@@ -2,20 +2,14 @@
 
 const http=require('node:http'), fs=require('node:fs'), path=require('node:path');
 const crypto=require('node:crypto');
-const {execFile}=require('node:child_process');
-const {promisify}=require('node:util');
 const {Readable}=require('node:stream');
 const {pipeline}=require('node:stream/promises');
-const run=promisify(execFile);
-const {serveMedia,validateTrackLink,makeMediaCache}=require('./media.cjs');
+const {serveMedia}=require('./media.cjs');
 
 const work=process.env.PLAYER_DATA_DIR||path.resolve(__dirname,'../../../work');
 const dir=process.env.PLAYER_MUSIC_DIR||path.join(work,'music-export','files');
 const token=process.env.TELEGRAM_BOT_TOKEN||fs.readFileSync(path.join(work,'bot-token.txt'),'utf8').trim();
 const owner=Number(process.env.TELEGRAM_OWNER_ID||fs.readFileSync(path.join(work,'owner-id.txt'),'utf8'));
-const yt=process.env.YT_DLP_PATH||path.join(work,'yt-dlp.exe');
-const ffmpeg=process.env.FFMPEG_PATH||path.join(work,'ffmpeg-package','imageio_ffmpeg','binaries','ffmpeg-win-x86_64-v9.0.2.exe');
-const getMedia=makeMediaCache(yt,ffmpeg);
 if(!token||!Number.isSafeInteger(owner)||owner<=0) throw Error('Telegram token and owner ID are required');
 const dbUrl=process.env.DATABASE_URL?new URL(process.env.DATABASE_URL):null;
 if(dbUrl&&process.env.DATABASE_CA) dbUrl.searchParams.delete('sslmode');
@@ -87,7 +81,6 @@ function rank(items,q) {
     seen.add(k);return true;
   }).slice(0,35);
 }
-const searchCache=new Map();
 const audiusCache=new Map();
 const audiusEnabled=process.env.ENABLE_AUDIUS!=='false';
 async function commons(q){
@@ -114,33 +107,13 @@ async function audius(q) {
     if(!r.ok)throw Error('Audius unavailable');
     const rows=(await r.json()).data;
     if(!Array.isArray(rows))throw Error('Audius search response invalid');
-    return rows.filter(x=>x.is_streamable===true&&!x.stream_conditions&&/^[A-Za-z0-9]{2,24}$/.test(x.id))
+    return rows.filter(x=>x.is_downloadable===true&&!x.is_download_gated&&x.access?.download!==false&&x.is_streamable===true&&!x.stream_conditions&&/^[A-Za-z0-9]{2,24}$/.test(x.id))
       .map(x=>({id:x.id,source:'audius',title:String(x.title||'Без названия').slice(0,200),
         artist:String(x.user?.name||'').slice(0,160),duration:Number(x.duration)||0,
         downloadable:x.is_downloadable===true&&!x.is_download_gated&&x.access?.download!==false,
         url:/^\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/?$/.test(x.permalink||'')?'https://audius.co'+x.permalink:null}));
   }).catch(e=>{audiusCache.delete(k);throw e;});
   audiusCache.set(k,{at:Date.now(),result});return result;
-}
-function soundcloud(q) {
-  const k=normalize(q), cached=searchCache.get(k);
-  if(cached&&Date.now()-cached.at<180_000) return cached.result;
-  if(searchCache.size>=40) searchCache.delete(searchCache.keys().next().value);
-  const result=new Promise((resolve,reject)=>{
-    execFile(yt,['--ignore-config','--flat-playlist','--dump-single-json','--no-warnings','--socket-timeout','7','--retries','0','--','scsearch20:'+q],
-      {timeout:20_000,maxBuffer:3*1024*1024,windowsHide:true},(error,stdout)=>{
-        if(error)return reject(error);
-        try{
-          const rows=JSON.parse(stdout).entries||[];
-          resolve(rows.flatMap(x=>{
-            const url=validateTrackLink(x?.webpage_url||x?.url);
-            return url?[{url,source:'soundcloud',title:String(x.title||'Без названия').slice(0,200),
-              artist:String(x.uploader||'').slice(0,160),duration:Number(x.duration)||0}]:[];
-          }));
-        }catch(e){reject(e);}
-    });
-  }).catch(e=>{searchCache.delete(k);throw e;});
-  searchCache.set(k,{at:Date.now(),result});return result;
 }
 const stateFile=path.join(work,'miniapp-playlists.json');
 async function readState() {
@@ -218,32 +191,8 @@ async function handle(req,res) {
       '; Max-Age=86400; HttpOnly; SameSite=Lax; Path=/'+(secure?'; Secure':''));
     return json(res,200,{ok:true,session,media});
   }
-  const mediaOK=['/stream','/hls','/audio','/audius-stream'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
+  const mediaOK=['/audio','/audius-stream'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
   if(!mediaOK&&!sessionOK(req)&&!authorized(u.searchParams.get('auth')||''))return json(res,403,{error:'Telegram authorization required'});
-  if(u.pathname==='/api/import/soundcloud'&&req.method==='POST'){
-    const input=await requestJSON(req);
-    let link;
-    try{link=new URL(input.url)}catch{return json(res,400,{error:'Укажи ссылку на плейлист или лайки SoundCloud.'})}
-    if(link.protocol!=='https:'||link.username||link.password||link.port)return json(res,400,{error:'Нужна обычная HTTPS-ссылка SoundCloud.'});
-    try{
-      if(link.hostname==='on.soundcloud.com'&&/^\/[A-Za-z0-9]+\/?$/.test(link.pathname)){
-        const reply=await fetch(link.origin+link.pathname,{redirect:'manual',signal:AbortSignal.timeout(8000)});
-        await reply.body?.cancel();
-        link=new URL(reply.headers.get('location'));
-      }
-      if(!['soundcloud.com','www.soundcloud.com','m.soundcloud.com'].includes(link.hostname)||!/^\/[\w-]+\/(sets\/[\w-]+|likes)\/?$/.test(link.pathname))return json(res,400,{error:'Скопируй полный адрес публичного плейлиста или страницы /likes из браузера.'});
-      const {stdout}=await run(yt,['--ignore-config','--flat-playlist','--dump-single-json','--no-warnings','--socket-timeout','8','--retries','1','--playlist-end','1001','--','https://soundcloud.com'+link.pathname],{timeout:45000,maxBuffer:24*1024*1024,windowsHide:true});
-      const set=JSON.parse(stdout),entries=set.entries||[];
-      if(entries.length>1000)return json(res,422,{error:'В подборке больше 1000 записей. Раздели её на несколько плейлистов.'});
-      const tracks=entries.flatMap(e=>{
-        const url=validateTrackLink(e?.webpage_url||e?.url);
-        if(!url)return [];
-        const [,artist,title]=new URL(url).pathname.split('/');
-        return [{url,artist:String(e.uploader||artist).slice(0,160),title:String(e.title||title.replace(/-/g,' ')).slice(0,200),source:'soundcloud',duration:Number(e.duration)||0}];
-      });
-      return json(res,200,{name:set.title||'SoundCloud',tracks,skipped:entries.length-tracks.length});
-    }catch{return json(res,502,{error:'SoundCloud не вернул подборку. Проверь, что ссылка открывается без входа.'});}
-  }
   if(u.pathname==='/audius-stream'&&['GET','HEAD'].includes(req.method)){
     const id=u.searchParams.get('id');
     if(!/^[A-Za-z0-9]{2,24}$/.test(id||''))return json(res,400,{error:'Invalid track ID'});
@@ -263,17 +212,8 @@ async function handle(req,res) {
       const id=u.searchParams.get('id');
       if(!/^[A-Za-z0-9]{2,24}$/.test(id))return json(res,400,{error:'Invalid track ID'});
       url='https://api.audius.co/v1/tracks/'+id+'/download?app_name=NoCensor';
-    }else{
-      const track=validateTrackLink(u.searchParams.get('url'));
-      if(!track)return json(res,400,{error:'Invalid track'});
-      try{
-        const {stdout}=await run(yt,['--ignore-config','--no-playlist','--no-warnings','--socket-timeout','8','--retries','0','-f','download','--get-url','--',track],
-          {timeout:22_000,windowsHide:true});
-        const original=new URL(stdout.trim());
-        if(original.protocol!=='https:'||!original.hostname.endsWith('.sndcdn.com'))throw Error();
-        url=original.href;
-      }catch(e){return json(res,/Requested format is not available/i.test(e.stderr||'')?403:502,{error:'Original download unavailable'});}
     }
+    else return json(res,400,{error:'Missing ID'});
     const abort=new AbortController();
     res.once('close',()=>abort.abort());
     try{
@@ -299,11 +239,11 @@ async function handle(req,res) {
       catch{return json(res,502,{error:'Commons unavailable'})}
     }
     if(source==='library') return json(res,200,rank(local,q));
-    if(source==='soundcloud'||source==='audius') {
-      try{return json(res,200,rank(await (source==='soundcloud'?soundcloud(q):audius(q)),q));}
+    if(source==='audius') {
+      try{return json(res,200,rank(await (audius(q)),q));}
       catch{return json(res,502,{error:'Music source unavailable'});}
     }
-    const results=await Promise.allSettled([soundcloud(q),audius(q)]);
+    const results=await Promise.allSettled([commons(q),audius(q)]);
     if(results.every(x=>x.status==='rejected')&&!local.length)return json(res,502,{error:'Music sources unavailable'});
     return json(res,200,rank(local.concat(...results.flatMap(x=>x.status==='fulfilled'?[x.value]:[])),q));
   }
@@ -319,26 +259,6 @@ async function handle(req,res) {
       catch{return json(res,503,{error:'Playlist storage unavailable'});}
     }
     return json(res,405,{error:'Method not allowed'});
-  }
-  if(u.pathname==='/hls'&&req.method==='GET'){
-    const track=validateTrackLink(u.searchParams.get('url'));
-    if(!track)return json(res,400,{error:'Invalid track'});
-    try{
-      const {stdout}=await run(yt,['--ignore-config','--no-playlist','--no-warnings','--socket-timeout','7','--retries','0','-f','bestaudio[protocol^=m3u8]','--get-url','--',track],{timeout:20000,windowsHide:true});
-      const stream=new URL(stdout.trim());
-      if(stream.protocol!=='https:'||!stream.hostname.endsWith('.sndcdn.com'))throw Error();
-      res.writeHead(302,{Location:stream.href});
-      return res.end();
-    }catch{return json(res,502,{error:'Stream unavailable'});}
-  }  if(u.pathname==='/stream') {
-    if(!['GET','HEAD'].includes(req.method))return json(res,405,{error:'Method not allowed'});
-    const link=validateTrackLink(u.searchParams.get('url'));
-    if(!link)return json(res,400,{error:'Invalid SoundCloud track'});
-    let p;
-    try{p=await getMedia(link);}
-    catch(e){if(!res.destroyed)return json(res,e.status||502,{error:'Audio source unavailable'});return;}
-    if(!res.destroyed)return serveMedia(req,res,p,'audio/mp4');
-    return;
   }
   if(u.pathname==='/audio') {
     const name=u.searchParams.get('name');
