@@ -15,7 +15,20 @@ html,body,button,a,input{touch-action:pan-x pan-y}
 input,textarea,select{font-size:16px!important}
 .row{display:flex;flex-wrap:wrap;align-items:center}
 .row .track{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}
-body:has(input[type=search]:focus) footer{display:none} form.search{scroll-margin-top:16px}</style>
+body:has(input[type=search]:focus) footer{display:none}
+.findMusic{display:flex;align-items:center;gap:15px;width:100%;padding:17px 19px;margin:0 0 18px;background:var(--mint);color:#102519;border:0;border-radius:16px;font-size:17px;font-weight:650;text-align:left}
+.findMusic:before{content:"";width:14px;height:14px;border:2px solid;border-radius:50%;flex:none}
+.findMusic:after{content:"";position:absolute;width:9px;height:2px;background:currentColor;transform:translate(13px,8px) rotate(45deg)}
+form.search{position:sticky;top:var(--keyboard-top,0px);z-index:5;background:var(--bg);padding:10px 0;margin:0}
+form.search input[type=search]{border:1px solid var(--mint);height:50px;border-radius:14px;padding-inline:14px}
+form.search input::placeholder{color:#d0dfd4}
+.hints{max-height:min(220px,var(--room,40dvh));overflow-y:auto}
+.hints button{background:transparent;display:flex;align-items:center;text-align:left;width:100%;gap:12px;min-height:46px;padding:8px 4px;border:0;border-bottom:1px solid var(--line);color:var(--ink)}
+.hints span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.hints small{color:var(--mint)}
+body:has(.search input:focus) main{padding-bottom:100vh}
+
+</style>
 <script>
 for(const event of ['gesturestart','gesturechange'])document.addEventListener(event,e=>e.preventDefault(),{passive:false});
 </script>
@@ -126,13 +139,14 @@ audio.addEventListener('error',async()=>{const id=queue[position],n=playableId;
   $('status').textContent='Трек недоступен. Попробуй ещё раз.';renderTransport();
 });
 seek.oninput=()=>{if(!seek.disabled)audio.currentTime=Number(seek.value)};
-function clear(view,title,subtitle){appView=view;app.replaceChildren(node('h1','',title));if(subtitle)app.append(node('p','intro muted',subtitle))}
+function clear(view,title,subtitle){searchRequest?.abort();appView=view;app.replaceChildren(node('h1','',title));if(subtitle)app.append(node('p','intro muted',subtitle))}
 function tile(title,subtitle,go){const e=button('',go,'tile');e.append(node('strong','',title),node('span','more',subtitle));return e}
 function usable(id){return savedKeys.has(trackKey(id))||(!/^(ref|sc):/.test(id)&&(!remoteItem(id)||result(id).downloadable===true))}
 function home(){
   clear('home','Моя музыка',linked?'Личная коллекция, поиск и плейлисты.':'Слушай сохранённые файлы. Для поиска онлайн открой плеер из Telegram.');
   const actions=node('div','actions');
-  actions.append(button('Поиск',()=>search(),'primary'),button('Импорт аудиофайлов',()=>$('file-input').click()),button('Новый плейлист',newList));
+  app.insertBefore(button('Поиск музыки',()=>{window.Telegram?.WebApp?.expand?.();search();app.querySelector('input').focus({preventScroll:true})},'findMusic'),app.firstChild);
+  actions.append(button('Импорт аудиофайлов',()=>$('file-input').click()),button('Новый плейлист',newList));
   app.append(actions,node('h2','','Библиотека'));
   const tiles=node('div','tiles');
   tiles.append(tile('Скачанные','На этом устройстве',async()=>showList('Скачанные',await getKeys().catch(()=>[]))));
@@ -189,7 +203,7 @@ function addRows(out,items,options={}){
 }
 function showList(name,items,kind){
   clear(!kind&&name==='Скачанные'?'downloads':'list',name,items.length+' треков');
-  const bar=node('form','search'),input=node('input');input.type='search';input.placeholder='Поиск в подборке';bar.append(input);
+  const bar=node('form','search'),input=node('input');input.type='search';input.placeholder='Поиск в подборке';bar.append(input);pinSearch(input);
   bar.onsubmit=e=>e.preventDefault();
   const out=node('div','result');app.append(bar,out);
   const draw=()=>{const filtered=items.filter(x=>usable(x)&&label(x).toLocaleLowerCase().includes(input.value.trim().toLocaleLowerCase()));
@@ -221,21 +235,49 @@ async function directCommons(q,signal){
     return [{title:page.title.slice(5).replace(/\.[^.]+$/,''),artist:'',source:'commons',url:'https://commons.wikimedia.org/?curid='+page.pageid,audio:audio.href,original:info.url,downloadable:true}];
   });
 }
-function search(query='',selection=null){
-  clear('search','Поиск','Только записи для скачивания · Audius, Wikimedia Commons и твои файлы.');
-  const form=node('form','search'),input=node('input');input.type='search';input.placeholder='Исполнитель или название';input.maxLength=120;
-  const submit=node('button','primary','Найти');submit.type='submit';form.append(input,submit);
-  const out=node('div','result'),summary=node('p','help');app.append(form,summary,out);
-  window.scrollTo(0,0);
-  const reveal=()=>{
+function pinSearch(input){
+  const v=window.visualViewport;
+  const align=()=>{
     if(document.activeElement!==input)return;
-    const rect=input.getBoundingClientRect(),v=window.visualViewport;
-    if(rect.bottom>(v?.height||innerHeight)+(v?.offsetTop||0)-12||rect.top<(v?.offsetTop||0))input.scrollIntoView({block:'center'});
+    const top=Math.max(0,v?.offsetTop||0);
+    app.style.setProperty('--keyboard-top',top+'px');
+    app.style.setProperty('--room',Math.max(48,(v?.height||innerHeight)-90)+'px');
+    const delta=input.parentElement.getBoundingClientRect().top-top;
+    if(Math.abs(delta)>2)window.scrollBy(0,delta);
   };
-  input.onfocus=()=>{window.visualViewport?.addEventListener('resize',reveal);setTimeout(reveal,350)};
-  input.onblur=()=>window.visualViewport?.removeEventListener('resize',reveal);
-  form.onsubmit=async e=>{
-    e.preventDefault();input.blur();const q=input.value.trim();if(!q)return;
+  input.enterKeyHint='search';input.autocomplete='off';input.setAttribute('aria-label',input.placeholder);
+  input.onfocus=()=>{
+    v?.addEventListener('resize',align);v?.addEventListener('scroll',align);
+    requestAnimationFrame(align);setTimeout(align,350);
+  };
+  input.onblur=()=>{
+    v?.removeEventListener('resize',align);v?.removeEventListener('scroll',align);
+    app.style.removeProperty('--keyboard-top');
+  };
+}
+function search(query='',selection=null){
+  clear('search','Поиск');
+  const form=node('form','search'),input=node('input');input.type='search';input.placeholder='Артист или трек';input.maxLength=120;
+  const submit=node('button','primary','Найти');submit.type='submit';form.append(input,submit);
+  const hints=node('div','hints'),out=node('div','result'),summary=node('p','help','Введи хотя бы две буквы для подсказок');
+  hints.setAttribute('aria-label','Подсказки');summary.setAttribute('aria-live','polite');
+  app.append(form,hints,summary,out);pinSearch(input);
+  window.scrollTo(0,0);
+  let timer;
+  input.oninput=e=>{
+    clearTimeout(timer);searchRequest?.abort();hints.replaceChildren();out.replaceChildren();
+    summary.textContent='Введи хотя бы две буквы для подсказок';
+    if(!e.isComposing&&recordingText(input.value).length>=2){
+      summary.textContent='Ищу музыку…';
+      timer=setTimeout(()=>{if(input.isConnected)run(true)},320);
+    }
+  };
+  form.refresh=()=>{if(input.value.trim())run(document.activeElement===input)};
+  form.onsubmit=e=>{e.preventDefault();run(false)};
+  async function run(preview){
+    clearTimeout(timer);
+    if(!preview){input.blur();hints.replaceChildren();window.scrollTo(0,0)}
+    const q=input.value.trim();if(!recordingText(q))return;
     searchRequest?.abort();const ctl=new AbortController();searchRequest=ctl;
     const requested=recordingText(q),words=requested.split(' ').filter(Boolean);
     const pool=[...savedKeys.values(),...tracks,...Object.values(playlists).flat(),...Object.values(devicePlaylists).flat()];
@@ -254,9 +296,29 @@ function search(query='',selection=null){
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
       const seen=new Set();
-      addRows(out,[...new Set([...local,...bySource.library,...bySource.commons,...bySource.audius])].filter(usable).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
+      const matches=[...new Set([...local,...bySource.library,...bySource.commons,...bySource.audius])].filter(usable).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
         const key=trackKey(id);if(seen.has(key))return false;seen.add(key);return true;
-      }),{choose,empty:pending?'Ищем музыку…':'Нет записей с подтверждённым скачиванием.'});
+      });
+      if(preview){
+        const choices=new Map();
+        for(const id of matches){
+          const info=result(id),parts=label(id).split(/ [—–-] /);
+          for(const [name,kind] of [[info.artist||(parts.length>1?parts[0]:''),'Артист'],[info.title||parts.at(-1),'Трек']]){
+            if(!name||name.length>120)continue;
+            const key=recordingText(name);
+            if(key!==requested&&key.includes(requested)&&!choices.has(key))
+              choices.set(key,{name,kind,rank:(key.startsWith(requested)?0:2)+(kind==='Артист'?0:1)});
+          }
+        }
+        hints.replaceChildren();
+        for(const {name,kind} of [...choices.values()].sort((a,b)=>a.rank-b.rank).slice(0,4)){
+          const option=button('',()=>{input.value=name;form.requestSubmit()},'suggestion');
+          option.onmousedown=e=>e.preventDefault();
+          option.append(node('span','',name),node('small','',kind));
+          hints.append(option);
+        }
+      }
+      addRows(out,matches,{choose,empty:pending?'Ищем музыку…':'Нет записей с подтверждённым скачиванием.'});
       summary.textContent=!linked?'Поиск по медиатеке устройства':pending?'Ищу ещё · осталось источников '+pending:failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
     draw();
@@ -466,7 +528,7 @@ async function connect(attempt=0){
     const auth=await api('/api/session',{method:'POST',headers:{authorization:'Telegram '+initData},signal:AbortSignal.timeout(75000)});
     session=auth.session;mediaTicket=auth.media;linked=true;notice('');
     if(appView==='home')home();
-    if(appView==='search')app.querySelector('form')?.requestSubmit();
+    if(appView==='search')app.querySelector('form')?.refresh?.();
     void api('/api/tracks').then(data=>{if(Array.isArray(data)){tracks=data;remember();if(appView==='home')home()}}).catch(()=>{});
     let data;
     try{data=await api('/api/playlists')}
