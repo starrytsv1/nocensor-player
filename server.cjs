@@ -167,6 +167,68 @@ const staticFiles=new Map([['/',['index.html','text/html; charset=utf-8']],['/sw
   ['/import.js',['import.js','text/javascript; charset=utf-8']],
   ['/manifest.webmanifest',['manifest.webmanifest','application/manifest+json']],['/icon-192.png',['icon-192.png','image/png']],
   ['/icon-512.png',['icon-512.png','image/png']]]);
+
+const catalogs=new Map();
+const cc=/^https?:\/\/creativecommons\.org\/(?:licenses\/by(?:-[a-z]+)*|publicdomain\/(?:zero|mark))\//i;
+function signedTrack(key,track){
+  const id=Buffer.from(key).toString('base64url');
+  const sign=crypto.createHmac('sha256',mediaSecret).update('catalog:'+id).digest('base64url');
+  return {...track,id:id+'.'+sign,downloadable:true};
+}
+async function metadata(url){
+  const r=await fetch(url,{signal:AbortSignal.timeout(7500),headers:{'User-Agent':'NoCensorPlayer/1.0 (https://github.com/starrytsv1/nocensor-player)'}});
+  if(!r.ok)throw Error('Catalog '+r.status);
+  return r.json();
+}
+async function openMusic(q){
+  const d=await metadata('https://api.openverse.org/v1/audio/?category=music&source=jamendo&page_size=20&q='+encodeURIComponent(q));
+  return d.results.flatMap(x=>{
+    if(!cc.test(x.license_url)||!x.title||x.duration<30000)return [];
+    const id=x.foreign_landing_url?.match(/^https:\/\/www\.jamendo\.com\/track\/(\d+)/)?.[1];
+    if(!id||!x.url?.startsWith('https://prod-1.storage.jamendo.com/')||new URL(x.url).searchParams.get('trackid')!==id)return [];
+    return [signedTrack('j:'+id,{source:'jamendo',artist:x.creator||'',title:x.title,duration:Math.round(x.duration/1000),url:x.foreign_landing_url,license:x.license_url})];
+  });
+}
+async function archiveMusic(q,collection){
+  const words=normalize(q).split(' ').map(w=>'"'+w+'"').join(' AND ');
+  const query='mediatype:audio AND collection:'+collection+' AND licenseurl:* AND (creator:('+words+') OR title:('+words+') OR description:('+words+'))';
+  const result=await metadata('https://archive.org/advancedsearch.php?output=json&rows=4&fl[]=identifier&q='+encodeURIComponent(query));
+  const albums=await Promise.allSettled(result.response.docs.map(async({identifier:id})=>{
+    if(!/^[\w.-]+$/.test(id))return [];
+    const item=await metadata('https://archive.org/metadata/'+id),m=item.metadata;
+    if(item.is_dark||m['access-restricted-item']==='true'||!cc.test(m.licenseurl))return [];
+    return item.files.flatMap(f=>{
+      if(f.private||!/^([^/\\]+)\.mp3$/i.test(f.name)||Number(f.size)>50000000||!(Number(f.length)>=30))return [];
+      const artist=String(f.artist||m.creator||'').slice(0,160);
+      const title=String(f.title||f.name.slice(0,-4)).slice(0,200);
+      if(!normalize(q).split(' ').every(w=>normalize(artist+' '+title).includes(w)))return [];
+      return [signedTrack('a:'+id+'/'+encodeURIComponent(f.name),{source:collection,artist,title,duration:Math.round(Number(f.length)),url:'https://archive.org/details/'+id,license:String(m.licenseurl)})];
+    });
+  }));
+  if(albums.length&&albums.every(x=>x.status==='rejected'))throw Error('metadata unavailable');
+  return albums.flatMap(x=>x.value||[]);
+}
+function catalogSearch(source,q){
+  const key=source+':'+q.toLowerCase(),hit=catalogs.get(key);
+  if(hit&&hit.until>Date.now())return hit.promise;
+  if(catalogs.size>=100)catalogs.delete(catalogs.keys().next().value);
+  const promise=(source==='openverse'?openMusic(q):archiveMusic(q,source)).catch(e=>{catalogs.delete(key);throw e});
+  catalogs.set(key,{promise,until:Date.now()+600000});return promise;
+}
+async function catalogMedia(req,res,u){
+  const [id,sign]=(u.searchParams.get('id')||'').split('.');
+  if(!id||!sign||crypto.createHmac('sha256',mediaSecret).update('catalog:'+id).digest('base64url')!==sign)return json(res,403,{});
+  const key=Buffer.from(id,'base64url').toString();
+  const url=key.startsWith('j:')?'https://prod-1.storage.jamendo.com/?trackid='+key.slice(2)+'&format=mp32':'https://archive.org/download/'+key.slice(2);
+  const abort=new AbortController();res.once('close',()=>abort.abort());
+  const r=await fetch(url,{method:req.method,signal:AbortSignal.any([abort.signal,AbortSignal.timeout(120000)]),headers:req.headers.range?{range:req.headers.range}:{}});
+  if(!r.ok||! /^(audio\/|application\/octet-stream)/i.test(r.headers.get('content-type')||'')){
+    await r.body?.cancel();return json(res,502,{error:'File unavailable'});
+  }
+  res.writeHead(r.status,{'Content-Type':'audio/mpeg',...Object.fromEntries(['content-range','content-length','accept-ranges'].filter(k=>r.headers.has(k)&&!r.headers.has('content-encoding')).map(k=>[k,r.headers.get(k)]))});
+  if(!r.body)return res.end();
+  return pipeline(Readable.fromWeb(r.body),res);
+}
 async function handle(req,res) {
   const u=new URL(req.url,'http://localhost');
   res.setHeader('Cache-Control','no-store');
@@ -198,8 +260,9 @@ async function handle(req,res) {
       '; Max-Age=86400; HttpOnly; SameSite=Lax; Path=/'+(secure?'; Secure':''));
     return json(res,200,{ok:true,session,media});
   }
-  const mediaOK=['/audio','/audius-stream'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
+  const mediaOK=['/audio','/audius-stream','/catalog-media'].includes(u.pathname)&&validSession(u.searchParams.get('ticket'),mediaSecret);
   if(!mediaOK&&!sessionOK(req)&&!authorized(u.searchParams.get('auth')||''))return json(res,403,{error:'Telegram authorization required'});
+  if(u.pathname==='/catalog-media'&&['GET','HEAD'].includes(req.method))return catalogMedia(req,res,u);
   if(u.pathname==='/audius-stream'&&['GET','HEAD'].includes(req.method)){
     const id=u.searchParams.get('id');
     if(!/^[A-Za-z0-9]{2,24}$/.test(id||''))return json(res,400,{error:'Invalid track ID'});
@@ -241,6 +304,10 @@ async function handle(req,res) {
     const local=allFiles().filter(name=>words.every(w=>normalize(name).includes(w))).map(name=>
       ({name,source:'library',artist:'',title:name.replace(/\.[^.]+$/,''),duration:0}));
     const source=u.searchParams.get('source');
+    if(['openverse','freemusicarchive','netlabels'].includes(source)){
+      try{return json(res,200,rank(await catalogSearch(source,q),q))}
+      catch{return json(res,502,{error:'Catalog unavailable'})}
+    }
     if(source==='commons'){
       try{return json(res,200,rank(await commons(q),q))}
       catch{return json(res,502,{error:'Commons unavailable'})}

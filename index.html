@@ -70,7 +70,7 @@ function button(text,fn,cls='pill',label){let e=node('button',cls,text);e.type='
 function notice(text,isError=false){$('notice').textContent=text;$('notice').toggleAttribute('data-error',isError)}
 function remember(){writeStore(snapshotKey,{tracks,playlists})}
 function localItem(n){return typeof n==='string'&&n.startsWith('device:')}
-function remoteItem(n){return n.startsWith('wm:')||n.startsWith('au:')}
+function remoteItem(n){return n.startsWith('cat:')||n.startsWith('wm:')||n.startsWith('au:')}
 function result(n){if(remoteItem(n)||localItem(n)||/^(sc|ref):/.test(n)){try{return JSON.parse(n.slice(n.indexOf(':')+1))}catch{}}return{}}
 function label(n){const a=result(n);return a.title?(a.artist?a.artist+' — ':'')+a.title:n.replace(validExt,'')}
 function commonsAudio(id,original=false){
@@ -79,6 +79,7 @@ function commonsAudio(id,original=false){
   return src;
 }
 function mediaUrl(n, nativeHls=true){
+  if(n.startsWith('cat:'))return backend+'/catalog-media?id='+encodeURIComponent(result(n).id)+'&ticket='+encodeURIComponent(mediaTicket||'');
   if(n.startsWith('wm:'))return commonsAudio(n);
   if(n.startsWith('au:')){const id=result(n).id;return /^[A-Za-z0-9]{2,24}$/.test(id||'')?backend+'/audius-stream?id='+id+'&ticket='+encodeURIComponent(mediaTicket||''):''}
   const url='/audio?name='+encodeURIComponent(n);
@@ -167,7 +168,7 @@ function addRows(out,items,options={}){
   items.forEach((id,i)=>{
     const info=result(id),row=node('div','row'),main=button('' ,()=>play(items,i),'track');
     main.append(node('span','label',label(id)));
-    if(remoteItem(id))main.append(node('small','',((id.startsWith('wm:')?'Wikimedia Commons':'Audius')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
+    if(remoteItem(id))main.append(node('small','',((id.startsWith('cat:')?({jamendo:'Jamendo',freemusicarchive:'Free Music Archive',netlabels:'Netlabels'})[info.source]:id.startsWith('wm:')?'Wikimedia Commons':'Audius')+(info.duration?' · '+clock(info.duration):'')+(info.duration>0&&info.duration<=30?' · возможен фрагмент':''))));
     if(localItem(id))main.append(node('small','','На этом устройстве'));
     row.append(button('▶',()=>play(items,i),'glyph','Воспроизвести '+label(id)),main);
     const key=trackKey(id);
@@ -191,8 +192,8 @@ function addRows(out,items,options={}){
     saveButton.classList.add('offline-button');
     row.dataset.canDownload=String(info.downloadable!==false);
     renderOffline(row);
-    if(remoteItem(id)&&/^https:\/\/(audius\.co|commons\.wikimedia\.org)\//.test(info.url||'')){
-      const source=node('a','more','Источник');source.href=info.url;source.target='_blank';source.rel='noopener noreferrer';row.append(source);
+    if(remoteItem(id)&&/^https:\/\/(www\.jamendo\.com|archive\.org|audius\.co|commons\.wikimedia\.org)\//.test(info.url||'')){
+      const source=node('a','more','Источник');source.href=info.url;source.target='_blank';source.rel='noopener noreferrer';row.append(source);if(/^https?:\/\/creativecommons\.org\//.test(info.license||'')){const a=source.cloneNode();a.href=info.license;a.textContent='CC';row.append(a)}
     }
     if(options.choose)row.append(button('Выбрать',()=>options.choose(id),'pill'));
     else row.append(button('＋',()=>addToList(id),'glyph','Добавить в плейлист'));
@@ -283,7 +284,8 @@ function search(query='',selection=null){
     const pool=[...savedKeys.values(),...tracks,...Object.values(playlists).flat(),...Object.values(devicePlaylists).flat()];
     const local=pool.filter(n=>typeof n==='string'&&(!selection||!n.startsWith('ref:'))&&words.every(w=>recordingText(label(n)).includes(w)));
     const choose=selection?id=>selection.replace(selection.id,id):undefined;
-    const bySource={library:[],commons:[],audius:[]}, failed=[];let pending=linked?3:0;
+    const sources=['library','audius','openverse','freemusicarchive','netlabels','commons'];
+    const bySource={},failed=[];let pending=linked?sources.length:0;
     const variants=/remix|ремикс|slowed|sped up|nightcore|reverb|кавер|замедлен|караоке|пианино|\b(?:piano|cover|live|instrumental|karaoke|clean|edit|mashup)\b/giu;
     function relevance(id){
       const info=result(id), title=(info.title||label(id)).toLocaleLowerCase();
@@ -296,8 +298,8 @@ function search(query='',selection=null){
     const draw=()=>{
       if(searchRequest!==ctl||appView!=='search')return;
       const seen=new Set();
-      const matches=[...new Set([...local,...bySource.library,...bySource.commons,...bySource.audius])].filter(usable).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
-        const key=trackKey(id);if(seen.has(key))return false;seen.add(key);return true;
+      const matches=[...new Set([...local,...sources.flatMap(s=>bySource[s]||[])])].filter(usable).sort((a,b)=>relevance(b)-relevance(a)).filter(id=>{
+        const key=recordingText(label(id))||trackKey(id);if(seen.has(key))return false;seen.add(key);return true;
       });
       if(preview){
         const choices=new Map();
@@ -319,11 +321,12 @@ function search(query='',selection=null){
         }
       }
       addRows(out,matches,{choose,empty:pending?'Ищем музыку…':failed.length?'Часть источников не ответила. Попробуй повторить поиск.':'Нет доступных для скачивания записей по запросу «'+q+'».'});
-      summary.textContent=matches.length&&bySource.library.length?'В личной медиатеке: '+bySource.library.length:!linked?'Поиск по медиатеке устройства':pending?'Ищу ещё · осталось источников '+pending:failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
+      summary.textContent=!linked?'Поиск по медиатеке устройства':pending?'Ищу музыку…':matches.length?'Найдено: '+matches.length+(failed.length?' · Частичная выдача':''):'';
     };
     draw();
     if(!linked)return;
-    await Promise.all(Object.entries({library:'библиотека',commons:'Wikimedia Commons',audius:'Audius'}).map(async([source,label])=>{try{
+    await Promise.all(sources.map(async source=>{try{
+      if(preview&&source!=='library'&&source!=='audius'){await new Promise(resolve=>setTimeout(resolve,450));if(ctl.signal.aborted)return}
       const request=async()=>{
       const signal=AbortSignal.any?AbortSignal.any([ctl.signal,AbortSignal.timeout(25_000)]):ctl.signal;
       const response=await serverFetch('/api/search?source='+source+'&q='+encodeURIComponent(q),{credentials:'same-origin',headers:authHeaders(),signal});
@@ -344,8 +347,8 @@ function search(query='',selection=null){
           if(recordingText(x.title)===requested&&!recordingText(x.artist||'').includes(requested))return false;
         }
         return true;
-      }).map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':'wm:')+JSON.stringify(x));
-    }catch{failed.push(label)}finally{pending--;draw()}}));
+      }).map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':x.source==='commons'?'wm:':'cat:')+JSON.stringify(x));
+    }catch{failed.push(source)}finally{pending--;draw()}}));
   };
   if(query){input.value=query.slice(0,120);form.requestSubmit()}
 }
@@ -382,7 +385,7 @@ async function addToList(id){
   if(existing?.some(item=>trackKey(item)===trackKey(id)))return notice('Этот трек уже есть в «'+k+'».');
   if(await changeList(kind,k,arr=>{if(!arr.some(item=>trackKey(item)===trackKey(id)))arr.push(id)}))notice('Добавлено в «'+k+'».');
 }
-function trackKey(id){const item=result(id);return item.id&&id.startsWith('au:')?'au:'+item.id:item.url&&id.startsWith('sc:')?'sc:'+item.url:id}
+function trackKey(id){const item=result(id);return item.id&&id.startsWith('cat:')?'cat:'+item.id:item.id&&id.startsWith('au:')?'au:'+item.id:item.url&&id.startsWith('sc:')?'sc:'+item.url:id}
 async function newListForTrack(id){
   const input=node('input');input.placeholder='Название плейлиста';input.maxLength=80;
   const kind=linked&&cloudPlaylistsReady&&navigator.onLine&&!localItem(id)?'cloud':'local';
