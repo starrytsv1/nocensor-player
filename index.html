@@ -318,7 +318,7 @@ function search(query='',selection=null){
           hints.append(option);
         }
       }
-      addRows(out,matches,{choose,empty:pending?'Ищем музыку…':'Нет записей с подтверждённым скачиванием.'});
+      addRows(out,matches,{choose,empty:pending?'Ищем музыку…':failed.length?'Часть источников не ответила. Попробуй повторить поиск.':'Нет доступных для скачивания записей по запросу «'+q+'».'});
       summary.textContent=matches.length&&bySource.library.length?'В личной медиатеке: '+bySource.library.length:!linked?'Поиск по медиатеке устройства':pending?'Ищу ещё · осталось источников '+pending:failed.length?'Не ответили: '+failed.join(', ')+'. Доступные результаты показаны.':'Название версии не гарантирует, что запись без цензуры.';
     };
     draw();
@@ -326,14 +326,25 @@ function search(query='',selection=null){
     await Promise.all(Object.entries({library:'библиотека',commons:'Wikimedia Commons',audius:'Audius'}).map(async([source,label])=>{try{
       const request=async()=>{
       const signal=AbortSignal.any?AbortSignal.any([ctl.signal,AbortSignal.timeout(25_000)]):ctl.signal;
-      const response=await serverFetch('/api/search?source='+source+'&q='+encodeURIComponent(source==='audius'?requested:q),{credentials:'same-origin',headers:authHeaders(),signal});
+      const response=await serverFetch('/api/search?source='+source+'&q='+encodeURIComponent(q),{credentials:'same-origin',headers:authHeaders(),signal});
       if(!response.ok)throw Error();
       return response.json();};
       const data=await request().catch(error=>{
         if(source==='commons'&&!ctl.signal.aborted)return directCommons(q,AbortSignal.timeout(12000));
         throw error;
       });
-      bySource[source]=data.filter(x=>source!=='commons'||!/^LL-|^LibriVox/i.test(x.title)).map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':'wm:')+JSON.stringify(x));
+      bySource[source]=data.filter(x=>{
+        if(source==='library')return true;
+        if(source==='commons'&&/^(?:LL-|LibriVox)/i.test(x.title))return false;
+        const text=recordingText((x.artist||'')+' '+x.title);
+        if(!words.every(w=>text.includes(w)))return false;
+        if(/^(pharaoh|boulevard depo)$/.test(requested)){
+          if(!(' '+text+' ').includes(' '+requested+' '))return false;
+          if(/\b(?:flip|cover|remix|slowed|reverb|karaoke)\b|ремикс|кавер/i.test(x.title))return false;
+          if(recordingText(x.title)===requested&&!recordingText(x.artist||'').includes(requested))return false;
+        }
+        return true;
+      }).map(x=>x.source==='library'?x.name:(x.source==='audius'?'au:':'wm:')+JSON.stringify(x));
     }catch{failed.push(label)}finally{pending--;draw()}}));
   };
   if(query){input.value=query.slice(0,120);form.requestSubmit()}
