@@ -63,7 +63,50 @@ function allFiles() {
     .map(e=>e.name).sort((a,b)=>a.localeCompare(b,'ru'));}catch(e){if(e.code==='ENOENT')return[];throw e;}
 }
 const MIME={'.mp3':'audio/mpeg','.m4a':'audio/mp4','.aac':'audio/aac','.wav':'audio/wav','.ogg':'audio/ogg','.flac':'audio/flac'};
-function normalize(s) {return s.normalize('NFKC').toLocaleLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();}
+function normalize(s) {return s.normalize('NFKC').toLocaleLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim().replace(/бульв(?:а(?:р(?: д(?:е(?:п(?:о)?)?)?)?)?)?(?= |$)/g,'boulevard depo').replace(/фара(?:о(?:н)?)?(?= |$)/g,'pharaoh');}
+
+let table;
+async function privateTracks(){
+  if(!db)return [];
+  if(!table)table=db.query('CREATE TABLE IF NOT EXISTS personal_audio (name text PRIMARY KEY, audio bytea NOT NULL)').catch(e=>{table=null;throw e});
+  await table;
+  return (await db.query('SELECT name FROM personal_audio')).rows.map(x=>x.name);
+}
+async function library(){
+  const disk=allFiles();
+  try{return disk.concat(await privateTracks())}
+  catch(e){if(disk.length)return disk;throw e}
+}
+async function personalAudio(req,res,name){
+  if(!db||!name)return json(res,404,{error:'Track not found'});
+  const {rows}=await db.query('SELECT audio FROM personal_audio WHERE name=$1',[name]);
+  if(!rows.length)return json(res,404,{error:'Track not found'});
+  const buf=rows[0].audio, range=require('./media.cjs').parseRange(req.headers.range,buf.length);
+  if(range===false){res.writeHead(416,{'Content-Range':'bytes */'+buf.length});return res.end()}
+  const data=range?buf.subarray(range.start,range.end+1):buf;
+  if(range)res.setHeader('Content-Range','bytes '+range.start+'-'+range.end+'/'+buf.length);
+  res.writeHead(range?206:200,{'Content-Length':data.length,'Content-Type':'audio/mpeg','Accept-Ranges':'bytes'});
+  res.end(req.method==='HEAD'?undefined:data);
+}
+async function importTrack(req,res,u){
+  if(!db||!sessionOK(req)||!authorized(req.headers['x-telegram-data']||''))return json(res,403,{});
+  const name=u.searchParams.get('name'),size=Number(req.headers['content-length']);
+  if(!name||name.length>300||!name.endsWith('.mp3')||!Number.isInteger(size)||size<1024||size>12000000)return json(res,400,{});
+  await privateTracks();
+  const chunks=[];for await(const c of req)chunks.push(c);
+  const data=Buffer.concat(chunks);
+  if(crypto.createHash('sha256').update(data).digest('hex')!==req.headers['x-content-sha256']||
+     !(data.toString('ascii',0,3)==='ID3'||data[0]===255&&(data[1]&224)===224))return json(res,400,{});
+  const c=await db.connect();
+  try{
+    await c.query('BEGIN');
+    await c.query('LOCK TABLE personal_audio IN SHARE ROW EXCLUSIVE MODE');
+    const used=Number((await c.query('SELECT pg_database_size(current_database()) AS bytes')).rows[0].bytes);
+    if(used+size>500000000){await c.query('ROLLBACK');return json(res,507,{used})}
+    await c.query('INSERT INTO personal_audio VALUES ($1,$2) ON CONFLICT DO NOTHING',[name,data]);
+    await c.query('COMMIT');return json(res,200,{used});
+  }catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}
+}
 function rank(items,q) {
   const normalized=normalize(q), words=normalized.split(/\s+/).filter(Boolean);
   const number=new Intl.Collator('ru',{numeric:true});
@@ -79,7 +122,7 @@ function rank(items,q) {
     const k=x.source+'|'+normalize(x.artist+' '+x.title);
     if(seen.has(k)) return false;
     seen.add(k);return true;
-  }).slice(0,35);
+  }).slice(0,items[0]?.source==='library'?400:35);
 }
 const audiusCache=new Map();
 const audiusEnabled=process.env.ENABLE_AUDIUS!=='false';
@@ -102,7 +145,7 @@ async function audius(q) {
   if(cached&&Date.now()-cached.at<180_000)return cached.result;
   if(audiusCache.size>=40) audiusCache.delete(audiusCache.keys().next().value);
   const url=new URL('https://api.audius.co/v1/tracks/search');
-  url.search=new URLSearchParams({query:q,limit:30,app_name:'NoCensor'}).toString();
+  url.search=new URLSearchParams({query:q,limit:100,app_name:'NoCensor'}).toString();
   const result=fetch(url,{signal:AbortSignal.timeout(8_000)}).then(async r=>{
     if(!r.ok)throw Error('Audius unavailable');
     const rows=(await r.json()).data;
@@ -227,11 +270,12 @@ async function handle(req,res) {
     }catch{if(!res.headersSent&&!res.destroyed)return json(res,502,{error:'Download interrupted'});res.destroy();}
     return;
   }
+  if(u.pathname==='/api/personal'&&req.method==='POST')return importTrack(req,res,u);
   if(u.pathname==='/api/search'&&req.method==='GET') {
     const q=(u.searchParams.get('q')||'').trim();
     if(!q||q.length>120||!normalize(q))return json(res,400,{error:'Invalid query'});
     const words=normalize(q).split(/\s+/);
-    const local=allFiles().filter(name=>words.every(w=>normalize(name).includes(w))).map(name=>
+    const local=(['commons','audius'].includes(u.searchParams.get('source'))?[]:await library()).filter(name=>words.every(w=>normalize(name).includes(w))).map(name=>
       ({name,source:'library',artist:'',title:name.replace(/\.[^.]+$/,''),duration:0}));
     const source=u.searchParams.get('source');
     if(source==='commons'){
@@ -247,7 +291,7 @@ async function handle(req,res) {
     if(results.every(x=>x.status==='rejected')&&!local.length)return json(res,502,{error:'Music sources unavailable'});
     return json(res,200,rank(local.concat(...results.flatMap(x=>x.status==='fulfilled'?[x.value]:[])),q));
   }
-  if(u.pathname==='/api/tracks'&&req.method==='GET') return json(res,200,allFiles());
+  if(u.pathname==='/api/tracks'&&req.method==='GET') return json(res,200,await library());
   if(u.pathname==='/api/playlists') {
     if(req.method==='GET') {
       try{return json(res,200,await readState());}
@@ -262,7 +306,7 @@ async function handle(req,res) {
   }
   if(u.pathname==='/audio') {
     const name=u.searchParams.get('name');
-    if(!allFiles().includes(name))return json(res,404,{error:'Track not found'});
+    if(!allFiles().includes(name))return personalAudio(req,res,name);
     return serveMedia(req,res,path.join(dir,name),MIME[path.extname(name).toLowerCase()]);
   }
   return json(res,404,{error:'Not found'});
